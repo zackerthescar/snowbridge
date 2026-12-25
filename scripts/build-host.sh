@@ -89,7 +89,7 @@ PY
 
 # 4. compile: executor TU (hidden visibility, one exported entry) + compat objects (default visibility)
 cc "${CFLAGS[@]}" "${DEFS[@]}" "${INCS[@]}" -fvisibility=hidden -include "$COMPAT/sb-preamble.h" -c "$GLSRC/passthrough-opengl-host.c" -o "$OUT/obj/executor.o"
-for f in cf iosurface iosurface_consts cgl_egl cgl_iosurface pixelstore ycbcr policy glproc apple_emul dispatch; do
+for f in cf iosurface iosurface_consts cgl_egl cgl_iosurface pixelstore ycbcr policy glproc apple_emul dispatch zero_init; do
   cc "${CFLAGS[@]}" "${DEFS[@]}" -DGL_GLEXT_PROTOTYPES=1 -DSB_COMPAT_INTERNAL=1 -I"$COMPAT" -I"$COMPAT/include" -I"$OUT/gen" -c "$COMPAT/$f.c" -o "$OUT/obj/$f.o"
 done
 cc "${CFLAGS[@]}" -I"$COMPAT" -c "$OUT/gen/glproc-table.c" -o "$OUT/obj/glproc-table.o"

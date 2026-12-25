@@ -807,6 +807,23 @@ static cl_int VIMCLGLContextProps(CGLShareGroupObj sg, cl_context_properties pro
     return CL_SUCCESS;
 }
 
+/* A new memory object must not show what an earlier owner left in device memory: every guest process is the one
+ * host process to the driver, so it clears nothing in between, and Apple's CL hands out zeroed memory. Objects
+ * created without host data are therefore created from zeros. calloc'd pages stay untouched until the driver
+ * reads them. `bytes` over the limit (or 0) is left to the driver to reject. */
+static void *VIMCLZeros(cl_context ctx, size_t bytes, int *oom)
+{
+    cl_device_id devs[VIM_CL_MAX_DEVICES];
+    size_t n = 0; cl_ulong max = 0;
+    *oom = 0;
+    if (!bytes || clGetContextInfo(ctx, CL_CONTEXT_DEVICES, sizeof(devs), devs, &n) != CL_SUCCESS || n < sizeof(devs[0]) ||
+        clGetDeviceInfo(devs[0], CL_DEVICE_MAX_MEM_ALLOC_SIZE, sizeof(max), &max, NULL) != CL_SUCCESS || bytes > max)
+        return NULL;
+    void *p = calloc(1, bytes);
+    if (!p) *oom = 1;
+    return p;
+}
+
 static void VIMCLHostHandle(struct VIMCLHostState *st, int fd, const struct VIMCLReq *req,
                             const unsigned char *in)
 {
@@ -939,7 +956,19 @@ static void VIMCLHostHandle(struct VIMCLHostState *st, int fd, const struct VIMC
         }
         if (resp.status != CL_SUCCESS) break;
         cl_context_properties props[8] = { CL_CONTEXT_PLATFORM, (cl_context_properties)vim_cl_host.platform, 0 };
-        if (sg) {
+        /* A share-group request the host cannot honour (NVIDIA only shares with GLX, not EGL) still
+         * gets an ordinary context: Snow Leopard's Quartz Composer creates one for every renderer and
+         * draws nothing if that fails, but never makes CL objects from GL. It is not marked as GL, so
+         * clCreateFromGL* on it fails with CL_INVALID_CONTEXT, and cl_APPLE_gl_sharing stays unadvertised. */
+        int shared = sg && VIMCLGLSharingAvailable();
+        if (sg && !shared) {
+            fprintf(stderr, "snowbridge-cl: GL share group requested but GL sharing is unavailable: context created without it\n");
+            if (num_devs == 0) {
+                for (uint32_t i = 0; i < vim_cl_host.count && num_devs < VIM_CL_MAX_DEVICES; ++i) devs[num_devs++] = vim_cl_host.devs[i];
+                if (!num_devs) { resp.status = CL_DEVICE_NOT_FOUND; break; }
+            }
+        }
+        if (shared) {
             resp.status = VIMCLGLContextProps(sg, props);
             if (resp.status != CL_SUCCESS) break;
             if (num_devs == 0) {
@@ -956,7 +985,7 @@ static void VIMCLHostHandle(struct VIMCLHostState *st, int fd, const struct VIMC
         cl_context ctx = clCreateContext(props, num_devs, devs, NULL, NULL, &err);
         resp.status = err;
         if (err == CL_SUCCESS && ctx) {
-            resp.results[0] = VIMCLSlotAddFlag(st, VIM_CL_HK_CONTEXT, ctx, sg ? VIM_CL_GL_ID : 0);
+            resp.results[0] = VIMCLSlotAddFlag(st, VIM_CL_HK_CONTEXT, ctx, shared ? VIM_CL_GL_ID : 0);
             if (!resp.results[0]) { clReleaseContext(ctx); resp.status = CL_OUT_OF_HOST_MEMORY; }
         }
         break;
@@ -1056,7 +1085,15 @@ static void VIMCLHostHandle(struct VIMCLHostState *st, int fd, const struct VIMC
             host_flags |= CL_MEM_COPY_HOST_PTR;
             init_ptr = (void *)in;
         }
+        void *zeros = NULL;
+        if (!init_ptr) {
+            int oom;
+            zeros = VIMCLZeros(ctx, size, &oom);
+            if (oom) { resp.status = CL_OUT_OF_HOST_MEMORY; break; }
+            if (zeros) { host_flags |= CL_MEM_COPY_HOST_PTR; init_ptr = zeros; }
+        }
         cl_mem mem = clCreateBuffer(ctx, host_flags, size, init_ptr, &err);
+        free(zeros);
         resp.status = err;
         if (err == CL_SUCCESS && mem) resp.results[0] = VIMCLSlotAdd(st, VIM_CL_HK_MEM, mem);
         break;
@@ -1127,7 +1164,24 @@ static void VIMCLHostHandle(struct VIMCLHostState *st, int fd, const struct VIMC
             desc.image_row_pitch = 0;
             desc.image_slice_pitch = 0;
         }
+        void *zeros = NULL;
+        if (!init_ptr && desc.image_type != CL_MEM_OBJECT_IMAGE1D_BUFFER) {   /* that one shows its (zeroed) buffer */
+            size_t need = 0, reg[3] = { desc.image_width, 1, 1 };
+            switch (desc.image_type) {
+            case CL_MEM_OBJECT_IMAGE1D_ARRAY: reg[1] = desc.image_array_size; break;
+            case CL_MEM_OBJECT_IMAGE2D: reg[1] = desc.image_height; break;
+            case CL_MEM_OBJECT_IMAGE2D_ARRAY: reg[1] = desc.image_height; reg[2] = desc.image_array_size; break;
+            case CL_MEM_OBJECT_IMAGE3D: reg[1] = desc.image_height; reg[2] = desc.image_depth; break;
+            default: break;
+            }
+            int oom = 0;
+            if (!VIMCLImageSpan(desc.image_type, VIMCLImageElementBytes(&fmt), reg, 0, 0, &need))
+                zeros = VIMCLZeros(ctx, need, &oom);
+            if (oom) { resp.status = CL_OUT_OF_HOST_MEMORY; break; }
+            if (zeros) { host_flags |= CL_MEM_COPY_HOST_PTR; init_ptr = zeros; }
+        }
         cl_mem img = clCreateImage(ctx, host_flags, &fmt, &desc, init_ptr, &err);
+        free(zeros);
         resp.status = err;
         if (err == CL_SUCCESS && img) resp.results[0] = VIMCLSlotAdd(st, VIM_CL_HK_MEM, img);
         break;

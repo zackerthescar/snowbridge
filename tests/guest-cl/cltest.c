@@ -228,8 +228,8 @@ out:
     free(h); clReleaseCommandQueue(q); clReleaseContext(ctx);
 }
 
-/* cl_APPLE_gl_sharing: either the device advertises it and a GL buffer round trip works, or a share-group
- * context is refused with an error. */
+/* cl_APPLE_gl_sharing: either the device advertises it and a GL buffer round trip works, or it does not and a
+ * share-group context is an ordinary one (Quartz Composer needs it) on which clCreateFromGL* fails. */
 static void test_gl(cl_device_id dev)
 {
     CGLPixelFormatAttribute attr[] = { kCGLPFAAccelerated, (CGLPixelFormatAttribute)0 };
@@ -249,7 +249,9 @@ static void test_gl(cl_device_id dev)
     cl_context ctx = clCreateContext(props, 1, &dev, NULL, NULL, &err);
     printf("cl_APPLE_gl_sharing advertised: %s, share-group context: %d\n", adv ? "yes" : "no", err);
     if (!adv) {
-        CHECK(!ctx && err != CL_SUCCESS, "GL sharing not advertised -> share-group context refused (%d)", err);
+        CHECK(ctx && err == CL_SUCCESS, "share-group context without GL sharing is created (%d)", err);
+        cl_mem m = ctx ? clCreateFromGLBuffer(ctx, CL_MEM_READ_WRITE, vbo, &err) : NULL;
+        CHECK(!m && err != CL_SUCCESS, "GL sharing not advertised -> clCreateFromGLBuffer refused (%d)", err);
     } else {
         CHECK(ctx && err == CL_SUCCESS, "share-group context (%d)", err);
         cl_mem m = ctx ? clCreateFromGLBuffer(ctx, CL_MEM_READ_WRITE, vbo, &err) : NULL;

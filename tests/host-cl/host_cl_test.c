@@ -247,6 +247,38 @@ static void suite(unsigned ptrsz)
       struct VIMCLImageTransferWire tw; memset(&tw, 0, sizeof(tw)); tw.region[0] = 4; tw.region[1] = 4; tw.region[2] = 1;
       CALLP(r, VIM_CL_OP_ENQUEUE_READ_IMAGE, &tw, sizeof(tw), q, im, 0, 0); OK(r, "read image");
       CHECK(r.n == 64 && !memcmp(r.out, ci.px, 64) && r.res[1] == 4, "image roundtrip (n=%u elem=%llu)", r.n, (unsigned long long)r.res[1]); rfree(&r);
+      /* objects created without host data must not expose what an earlier owner left in device memory
+       * (all guest processes are one host process, so the driver's between-process clearing does not help) */
+      { enum { ZN = 8 << 20, ZW = 1024, ZK = 16 };
+        unsigned char *dirty = malloc(ZN); memset(dirty, 0xA5, ZN);
+        for (size_t size = 256; size <= ZN; size *= 8) {
+            uint64_t ids[ZK]; size_t nzb = 0;
+            for (int k = 0; k < ZK; ++k) {
+                CALL(r, VIM_CL_OP_CREATE_BUFFER, ctx, 0, size); ids[k] = r.res[0]; rfree(&r);
+                /* write on the device, or the driver may never place it in video memory */
+                CALLP(r, VIM_CL_OP_ENQUEUE_WRITE_BUFFER, dirty, size, q, ids[k], 0, size, 0, 0); rfree(&r);
+            }
+            CALL(r, VIM_CL_OP_FINISH, q); rfree(&r);
+            for (int k = 0; k < ZK; ++k) { CALL(r, VIM_CL_OP_RELEASE_MEM, ids[k]); rfree(&r); }
+            for (int k = 0; k < ZK; ++k) {
+                CALL(r, VIM_CL_OP_CREATE_BUFFER, ctx, 0, size); ids[k] = r.res[0]; rfree(&r);
+                uint32_t zero4 = 0; CALLP(r, VIM_CL_OP_ENQUEUE_WRITE_BUFFER, &zero4, 4, q, ids[k], 0, 4, 0, 0); rfree(&r);   /* forces placement */
+                CALL(r, VIM_CL_OP_ENQUEUE_READ_BUFFER, q, ids[k], 0, size, 0, 0);
+                for (size_t i = 0; i < r.n; ++i) nzb += ((unsigned char *)r.out)[i] != 0;
+                rfree(&r);
+            }
+            for (int k = 0; k < ZK; ++k) { CALL(r, VIM_CL_OP_RELEASE_MEM, ids[k]); rfree(&r); }
+            CHECK(!nzb, "new %zu-byte buffers are zero (%zu non-zero bytes)", size, nzb);
+        }
+        struct { struct VIMCLImageFormatWire f; struct VIMCLImageDescWire d; } zi; memset(&zi, 0, sizeof(zi));
+        zi.f.channel_order = CL_RGBA; zi.f.channel_data_type = CL_UNSIGNED_INT8;
+        zi.d.image_type = CL_MEM_OBJECT_IMAGE2D; zi.d.image_width = ZW; zi.d.image_height = ZW;
+        CALLP(r, VIM_CL_OP_CREATE_IMAGE, &zi, sizeof(zi), ctx, CL_MEM_READ_WRITE); OK(r, "image without data"); uint64_t zm = r.res[0]; rfree(&r);
+        struct VIMCLImageTransferWire zt; memset(&zt, 0, sizeof(zt)); zt.region[0] = ZW; zt.region[1] = ZW; zt.region[2] = 1;
+        CALLP(r, VIM_CL_OP_ENQUEUE_READ_IMAGE, &zt, sizeof(zt), q, zm, 0, 0); OK(r, "read new image");
+        size_t nzb = 0; for (size_t i = 0; i < r.n; ++i) nzb += ((unsigned char *)r.out)[i] != 0;
+        CHECK(r.n == (size_t)ZW * ZW * 4 && !nzb, "new image is zero (%zu non-zero bytes)", nzb); rfree(&r); CALL(r, VIM_CL_OP_RELEASE_MEM, zm); rfree(&r);
+        free(dirty); }
       /* short pixel data must be rejected, not read past the request */
       struct { struct VIMCLImageFormatWire f; struct VIMCLImageDescWire d; unsigned char px[8]; } sh;
       memcpy(&sh, &ci, sizeof(sh));

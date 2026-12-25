@@ -30,8 +30,8 @@ the guest client falls back to its stock CPU OpenCL). The selection is logged on
 * **cl_APPLE_gl_sharing**: advertised only if the host driver really builds a `cl_khr_gl_sharing` context from
   the EGL display/context of the GL executor (probe via `SnowBridgeCLResolveGLShareGroup(NULL,..)`).
   Measured here: **NVIDIA 620.85 lists cl_khr_gl_sharing but rejects EGL** (`clGetGLContextInfoKHR` -> -59,
-  `clCreateContext` -> -30; only GLX works), so on the RTX 4090 it is NOT advertised and a guest asking for a
-  share-group context gets CL_INVALID_GL_SHAREGROUP_REFERENCE_KHR. The probe passes untested on a Mesa
+  `clCreateContext` -> -30; only GLX works), so on the RTX 4090 it is NOT advertised. A guest asking for a
+  share-group context gets an ordinary context (no sharing; `clCreateFromGL*` on it returns CL_INVALID_CONTEXT). The probe passes untested on a Mesa
   OpenCL (rusticl/clover) device: none is installed here. GL objects of a non-shared context are never forwarded
   to the driver (NVIDIA segfaults in clCreateFromGLBuffer on an ordinary context; found by the test).
 
@@ -104,8 +104,14 @@ Keeps `OpenCL.apple` (pristine), creates `OpenCS` = Apple's binary with LC_ID_DY
 * Buffer create/read/write/map larger than 64 MiB are split into several requests by the guest framework (a request
   carries at most 256 MiB). Event profiling of such a transfer covers only its last chunk. Image and rect transfers
   are NOT split: over 256 MiB they return CL_OUT_OF_HOST_MEMORY.
-* A share-group context request fails with -1000 (CL_INVALID_GL_CONTEXT_APPLE) whenever sharing is unavailable
-  (on NVIDIA always; see Part A). The original client silently returned a non-sharing context when no token was registered.
+* A share-group context request whose share group the GL library registered succeeds even when sharing is
+  unavailable (NVIDIA), without sharing: Snow Leopard's Quartz Composer creates such a context for every renderer and
+  draws nothing if that fails (black Arabesque/Shell/Spectrum savers), but only queries it. An app that really does
+  interop gets the error at `clCreateFromGL*` instead. An unregistered share group still fails with -1000.
 * Platform name/version strings come from Apple's library (1.0 on SL, 1.1 on Lion) while the GPU device reports 1.2.
   Device 0 is the host GPU, device 1 Apple's CPU device.
+* Buffers and images created without host data are created from zeros (as Apple's CL hands them out). Measured on
+  NVIDIA 620.85 before the change: a new 256 B..1 MiB buffer showed a released buffer's bytes; all guest processes are
+  one host process, so the driver clears nothing between them. Images are zeroed the same way (no leak was reproduced
+  for them). Not covered: `__local` and private kernel memory, which OpenCL leaves undefined.
 * SL's sshd sometimes does not listen after boot (launchd race, see docs/kiloscale/guest-mac-notes.md): reload ssh.plist in Terminal.
