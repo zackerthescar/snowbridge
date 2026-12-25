@@ -193,3 +193,23 @@ The one remaining OpenArena hang is the game's own: the signal interrupted mallo
 (speex_encoder_destroy). No patch of the GL library fixes that; only kill -9 (or the game) does.
 To adopt: install-payload.py (device) runs the script on libVIMPassthroughOpenGL.dylib before installing it. Not tried:
 code-signature enforcement beyond loading it (both guests load the patched, now mis-signed, file).
+
+## Long GPU work on SMP=2 guests: BEFORE baseline for the asynchronous waits (HEAD 66ff416)
+    nix develop -c tests/guest-gl/vm.sh snap; nix develop -c tests/guest-gl/build.sh
+    nix develop -c python3 tests/guest-gl/longwork.py sl      # and lion: CSV + "SUMMARY" line, exit status 0 = all pass
+The device runs each exchange on the vCPU thread, so that CPU takes no interrupts until the host answers. One long
+operation with a tiny footprint (64 work-items, 8x8 viewport), with and without a second thread of the same process doing
+mmap/munmap/fork:
+| | SL 10.6.3 | Lion 10.7.5 |
+|---|---|---|
+| with second thread, 0.5 s (CL finish/events, GL finish/readpixels) | survives; that thread frozen 0.5 s | survives, same |
+| with second thread, 1 s (all four) | **kernel panic** (pmap_flush_tlbs) | survives; thread frozen 1 s |
+| with second thread, CL 2/5/20 s | panics (1 s already) | survives; thread frozen for the whole operation |
+| no second thread, CL 5 s | **panic**; ssh 10 s, screen frozen | survives; screen updates only when it ends |
+| no second thread, CL 20 s | - (5 s panics) | survives; **no screen update for > 8 s**, ssh 5 s |
+| no second thread, GL (killed by the host at ~4.5 s) | **panic** in WindowServer (VMsvga2Accel IOFree) | survives |
+* So on SL any application's GPU wait over about 0.75 s (slto_us) can take the whole system down.
+* **Host side:** a GLSL draw of ~4.5 s is killed by the NVIDIA driver (`Xid 109 CTX SWITCH TIMEOUT`, 14 in this
+  session, all from these runs) on the GPU driving the desktop, and the guest gets **no GL error**. GL results nominally
+  longer than that in the longwork-*.csv files of this session are invalid; longwork.py now stops GL at 2 s and fails
+  a case that causes an Xid. A guest can therefore disturb the host's display GPU.

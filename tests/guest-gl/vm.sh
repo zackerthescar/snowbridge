@@ -28,7 +28,7 @@ ssh)  shift; SSH_PORT=$PORT exec "$ROOT/guest/opencl/ssh.sh" "$@" ;;
 scp)  shift; SSH_PORT=$PORT exec "$ROOT/guest/opencl/ssh.sh" scp "$@" ;;
 run)
     : "${OVMF_FD:?run inside nix develop}"
-    DISK=$W/$OSN.qcow2; VARS=$W/OVMF_VARS-$OSN.fd; ESP=$W/esp-$OSN.img
+    DISK=${DISK:-$W/$OSN.qcow2}; VARS=$W/OVMF_VARS-$OSN.fd; ESP=$W/esp-$OSN.img
     [ -f "$DISK" ] || cp --reflink=auto "$ROOT/guest/work/cl/$OSN.qcow2" "$DISK"   # OpenCL + GL payload already installed
     [ -f "$VARS" ] || { cp "$ROOT/guest/work/cl/OVMF_VARS-$OSN.fd" "$VARS"; chmod u+w "$VARS"; }
     # ESP is rebuilt each boot (same recipe as guest/mac/run.sh, incl. the firmware resolution)
