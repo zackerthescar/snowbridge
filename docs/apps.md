@@ -213,3 +213,18 @@ mmap/munmap/fork:
   session, all from these runs) on the GPU driving the desktop, and the guest gets **no GL error**. GL results nominally
   longer than that in the longwork-*.csv files of this session are invalid; longwork.py now stops GL at 2 s and fails
   a case that causes an Xid. A guest can therefore disturb the host's display GPU.
+
+## Long GPU work AFTER the asynchronous waits: acceptance (tests/guest-gl/longwork.py, delay mode)
+QEMU and kext: device's async build before it was committed (QEMU sha 803ff940..., gl-async, sync budget 2000 us; kext
+1.2.8 via SB_ACCEL_KEXT=guest/work/kext); executor built from b5c0dff. The long wait is an artificial host-side delay
+(exact, no GPU load) on clFinish/clWaitForEvents or on what a guest glFinish/glReadPixels sends.
+| SMP=2 | SL 10.6.3 | Lion 10.7.5 |
+|---|---|---|
+| with second thread, CL and GL, requested 0.5 to 20 s (GL waits are twice that: two delayed commands) | no panic; that thread never stalls (0.00 s) | no panic; stall at most 0.01 s |
+| no second thread, CL 5 and 20 s | Apple menu opens in 0.10-0.11 s, ssh 0.09 s | same |
+| no second thread, GL 10 and 40 s waits | complete | complete |
+Before: SL panicked at 1 s with a second thread, Lion froze for the whole operation. No host Xid during these runs.
+Not covered: GL UI liveness (the GL delay also holds back WindowServer), real GPU kernels (only device's smoke test),
+cancellation by killing a waiting process (device reported it; not run here), Lion's sleep/wake or guest reboot with a wait
+pending. Three faults of the test itself were fixed on the way (a focus-dependent UI probe, a global delay that froze the
+compositor, a probe that landed in the delayed GL setup), so earlier "ui-frozen" / "probe missed" rows are not results.
