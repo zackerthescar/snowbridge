@@ -44,7 +44,7 @@
       };
 
       # what a boot needs at run time: scripts, OpenCore inputs and the guest payload
-      guestSrc = src [ ./guest/mac ./guest/common ./third_party/vim/prebuilt ];
+      guestSrc = src [ ./guest/mac ./guest/common ./guest/toolchain/patch-gl-reentrant-lock.py ./guest/kext/prebuilt ./third_party/vim/prebuilt ];
       openCore = pkgs.fetchurl {
         url = "https://github.com/acidanthera/OpenCorePkg/releases/download/1.0.8/OpenCore-1.0.8-RELEASE.zip";
         sha256 = "2011e8b7216ecb2645d97ea710df965947edd406846e92050b9bc4190be6d27b";

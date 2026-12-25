@@ -132,3 +132,17 @@ the saver switch did not take effect, the shot still showed Arabesque); clean sh
 `guest/work/ocl-default/`. The SL disk holds one panic report dated Dec 12 (predates SnowBridge; same
 "Spinlock acquisition timed out" class, without any `slto_us`), none new.
 SL panic-rate measurement with `slto_us=750000`: pending (waits for an idle host).
+
+## Zeroing accelerator kext + GL lock patch (2026-12-25)
+Repro (`tests/device/kext-smoke.py sl|lion vim|<dir>`): Chess, `kill -9`, then `tests/guest-gl/nodraw.py` (presents without
+drawing); non-black pixels of that window. VIM prebuilt: stale 10/10 (SL 36 % of the screen, Lion 100 %); unmodified
+rebuild: same; zeroing build: 0 (SL 9/9 valid, Lion 10/10; the SL first iteration screenshots before the window is up).
+glprobe + cltest 45/45 on all five boots, no new panics.
+Comparison VIM vs zeroing kext (`tests/device/kext-accept.py`, SL, same executor, both with the patched GL library):
+latency 0.05-0.09 s both; cifilters 41/41 within 1 level both (mean 0.053); OpenArena 1024x640 timedemo 35.9/35.8 vs
+34.9/35.1 fps (-2.5 %, two runs per arm: cause not separated between bzero and compiler); full-screen OpenArena SIGTERM 3/3
+clean exits; Chess and menu bar correct.
+`install-payload.py` now patches `libVIMPassthroughOpenGL.dylib` with `guest/toolchain/patch-gl-reentrant-lock.py`
+(`--no-patch` to opt out; unknown input => VIM's original + warning). Default disks updated (rollback:
+`guest/work/rollback/*.pre-gllockpatch`); `tests/device/disk-update.py`: glprobe, `sigreent gpu quit` survives (SL, Lion).
+Lesson: the kext's version variable also names its required `VMsvga2` version; change only `CFBundleVersion`.

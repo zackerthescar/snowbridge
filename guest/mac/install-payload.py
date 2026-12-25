@@ -12,12 +12,16 @@ The kernel side (VMsvga2.kext, VMsvga2Accel.kext) is NOT installed to disk: it i
   /System/Library/Extensions/VMsvga2GA.plugin/Contents/{Info.plist,MacOS/VMsvga2GA}
   /Library/Application Support/SnowBridge/OriginalGraphics/<build>/GLEngine       <- verified backup of Apple's engine
 
+libVIMPassthroughOpenGL.dylib is patched on the host first (guest/toolchain/patch-gl-reentrant-lock.py: a GL call from
+a signal handler no longer deadlocks the process, e.g. OpenArena on SIGTERM). The patcher only accepts the exact files
+it knows; anything else installs VIM's original with a warning. --no-patch installs the original.
+
 Idempotent (digest compares, never backs up its own engine).  `--uninstall` restores Apple's GLEngine and removes the rest.
 Not installed on purpose: VIM's helper agents (opengl-guest-agent/display-agent/clipboard/...: they talk to VIM's macOS host app).
 
 usage: install-payload.py [--os sl|lion] [--port 2299] [--uninstall] [--no-restart-hint]
 """
-import argparse, hashlib, io, os, subprocess, sys, tarfile
+import argparse, hashlib, io, os, subprocess, sys, tarfile, tempfile
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 PREBUILT = os.path.join(ROOT, "third_party/vim/prebuilt/PassthroughOpenGL")
@@ -25,8 +29,21 @@ PREBUILT = os.path.join(ROOT, "third_party/vim/prebuilt/PassthroughOpenGL")
 KEY = os.environ.get("SSH_KEY") or next((k for k in (os.path.abspath("guest/work/ssh/id_rsa"),
                                                      os.path.join(ROOT, "guest/work/ssh/id_rsa")) if os.path.exists(k)), None)
 USER = os.environ.get("GUEST_USER", "kiloscale")
+PATCHER = os.path.join(ROOT, "guest/toolchain/patch-gl-reentrant-lock.py")
 FILES = ["GLEngine", "libVIMPassthroughOpenGL.dylib", "VMsvga2GA.plugin/Contents/Info.plist",
          "VMsvga2GA.plugin/Contents/MacOS/VMsvga2GA"]
+
+
+def patched_library(original, workdir):
+    """Path of the reentrancy-patched copy of the client library, or `original` (with a warning) if it was refused."""
+    out = os.path.join(workdir, "libVIMPassthroughOpenGL.dylib")
+    r = subprocess.run([sys.executable, PATCHER, original, out], capture_output=True, text=True)
+    if r.returncode:
+        print("WARNING: GL library NOT patched, installing VIM's original: %s" % (r.stderr or r.stdout).strip()[-300:],
+              file=sys.stderr)
+        return original
+    print("GL library patched: sha256 %s..." % hashlib.sha256(open(out, "rb").read()).hexdigest()[:16])
+    return out
 
 
 def ssh(port, cmd, stdin=None, check=True):
@@ -99,6 +116,7 @@ def main():
     ap.add_argument("--os", choices=["sl", "lion"])
     ap.add_argument("--port", type=int, default=int(os.environ.get("SSH_PORT", "0")))
     ap.add_argument("--uninstall", action="store_true")
+    ap.add_argument("--no-patch", action="store_true", help="install VIM's unpatched GL client library")
     a = ap.parse_args()
     a.port = a.port or (2223 if a.os == "lion" else 2222)
     ver = ssh(a.port, "sw_vers -productVersion").strip()
@@ -109,13 +127,19 @@ def main():
         print(ssh(a.port, "sudo -n sh -c '%s'" % UNINSTALL.replace("'", "'\\''")))
         return
     src = os.path.join(PREBUILT, {"sl": "snowleopard", "lion": "lion"}[osn], "GuestTools")
+    paths = {f: os.path.join(src, f) for f in FILES}
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w") as t:
-        for f in FILES:
-            ti = t.gettarinfo(os.path.join(src, f), arcname="sbpayload/" + f)
-            ti.uid = ti.gid = 0; ti.uname = ti.gname = ""
-            with open(os.path.join(src, f), "rb") as fh:
-                t.addfile(ti, fh)
+    with tempfile.TemporaryDirectory() as workdir:
+        lib = "libVIMPassthroughOpenGL.dylib"
+        if not a.no_patch:
+            paths[lib] = patched_library(paths[lib], workdir)
+        with tarfile.open(fileobj=buf, mode="w") as t:
+            for f in FILES:
+                ti = t.gettarinfo(paths[f], arcname="sbpayload/" + f)
+                ti.uid = ti.gid = 0; ti.uname = ti.gname = ""
+                ti.mode = 0o644 if f.endswith(".plist") else 0o755
+                with open(paths[f], "rb") as fh:
+                    t.addfile(ti, fh)
     ssh(a.port, "rm -rf /tmp/sbpayload; cd /tmp && tar xf -", stdin=buf.getvalue())
     print(ssh(a.port, "sudo -n sh -c '%s'" % INSTALL.replace("'", "'\\''")))
     print("reboot the guest (GLEngine is loaded by WindowServer at login).")

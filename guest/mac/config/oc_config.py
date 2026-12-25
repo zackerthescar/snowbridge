@@ -172,13 +172,26 @@ def _vim_kexts(os_name):
     return os.path.join(VIM_PREBUILT, VIM_DIR[os_name], "Kernel")
 
 
+def accel_dir(os_name):
+    """Where VMsvga2Accel.kext comes from.  Default: guest/kext/prebuilt (VIM's source + zero-on-allocation patch, built by
+    guest/kext/build.py).  $SB_ACCEL_KEXT = "vim" selects VIM's prebuilt, or a build.py output directory."""
+    choice = os.environ.get("SB_ACCEL_KEXT") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "kext", "prebuilt")
+    if choice == "vim":
+        return _vim_kexts(os_name)
+    d = os.path.join(os.path.abspath(choice), VIM_DIR[os_name], "Kernel")
+    if not os.path.isfile(os.path.join(d, "VMsvga2Accel.kext", "Contents", "MacOS", "VMsvga2Accel")):
+        raise SystemExit("SB_ACCEL_KEXT: no VMsvga2Accel.kext in %s" % d)
+    return d
+
+
 def install_vim_kexts(dest, os_name, gpu_presentation=False):
     """Copy the prebuilt kexts into <esp>/EFI/OC/Kexts, applying VIM's personality edits."""
     src = _vim_kexts(os_name)
     for name in VIM_NAMES:
         # contents only: the sources may be read-only (nix store) and copytree would copy those modes
-        for d, _, files in os.walk(os.path.join(src, name + ".kext")):
-            t = os.path.join(dest, os.path.relpath(d, src))
+        base = accel_dir(os_name) if name == "VMsvga2Accel" else src
+        for d, _, files in os.walk(os.path.join(base, name + ".kext")):
+            t = os.path.join(dest, os.path.relpath(d, base))
             os.makedirs(t, exist_ok=True)
             for f in files:
                 shutil.copyfile(os.path.join(d, f), os.path.join(t, f))

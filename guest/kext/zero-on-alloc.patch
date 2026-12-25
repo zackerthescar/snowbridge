@@ -1,0 +1,68 @@
+diff -ru a/AC/UC/VMsvga2GLContext.cpp b/AC/UC/VMsvga2GLContext.cpp
+--- a/AC/UC/VMsvga2GLContext.cpp	2026-12-24 13:53:07.406689267 -0800
++++ b/AC/UC/VMsvga2GLContext.cpp	2026-12-25 07:44:54.791142759 -0800
+@@ -219,13 +219,14 @@
+ 														   kIOMemoryKernelUserShared |
+ 														   kIOMemoryPageable |
+ 														   kIODirectionInOut,
+-														   size,
++														   round_page(size),
+ 														   ((1ULL << (32 + PAGE_SHIFT)) - 1U) & -PAGE_SIZE);
+ 	buffer->md = bmd;
+ 	if (!bmd)
+ 		return false;
+ 	buffer->size = size;
+ 	buffer->kernel_ptr = static_cast<VendorCommandBufferHeader*>(bmd->getBytesNoCopy());
++	bzero(buffer->kernel_ptr, bmd->getCapacity());	/* SnowBridge: user mapped */
+ 	initCommandBufferHeader(buffer->kernel_ptr, size);
+ 	return true;
+ }
+@@ -255,7 +256,7 @@
+ 		return false;
+ 	m_context_buffer0.kernel_ptr = static_cast<VendorCommandBufferHeader*>(bmd->getBytesNoCopy());
+ 	p = m_context_buffer0.kernel_ptr;
+-	bzero(p, sizeof *p);
++	bzero(p, bmd->getCapacity());	/* SnowBridge: whole user mapped page, not only the header */
+ 	p->flags = 1;
+ 	p->data[3] = 1007;
+ 
+@@ -357,6 +358,7 @@
+ 				m_fences = bmd;
+ 				if (!bmd)
+ 					return kIOReturnNoResources;
++				bzero(bmd->getBytesNoCopy(), bmd->getCapacity());	/* SnowBridge: user mapped */
+ 				m_fences_ptr = static_cast<typeof m_fences_ptr>(bmd->getBytesNoCopy());
+ 			} else {
+ 				d = 2U * m_fences_len;
+@@ -369,6 +371,7 @@
+ 				if (!bmd)
+ 					return kIOReturnNoResources;
+ 				fptr = bmd->getBytesNoCopy();
++				bzero(fptr, bmd->getCapacity());	/* SnowBridge: user mapped */
+ 				memcpy(fptr, m_fences_ptr, m_fences_len);
+ 				m_fences->release();
+ 				m_fences = bmd;
+diff -ru a/AC/UC/VMsvga2Surface.cpp b/AC/UC/VMsvga2Surface.cpp
+--- a/AC/UC/VMsvga2Surface.cpp	2026-12-24 13:53:07.406689267 -0800
++++ b/AC/UC/VMsvga2Surface.cpp	2026-12-25 07:44:54.790631293 -0800
+@@ -806,6 +806,8 @@
+ 		SFLog(1, "%s[%#x]: Failed to allocate IOBufferMemoryDescriptor\n", __FUNCTION__, m_wID);
+ 		return false;
+ 	}
++	/* SnowBridge: this memory is mapped into the client task; never hand out recycled kernel pages */
++	bzero(bmd->getBytesNoCopy(), bmd->getCapacity());
+ 	m_backing.offset = 0U;
+ 	m_backing.vtb.md = bmd;
+ 	if (!m_provider->Have3D() && !m_provider->HaveScreen()) {
+@@ -857,8 +859,9 @@
+ 	m_backing.self = static_cast<uint8_t*>(m_provider->VRAMRealloc(m_backing.self, m_backing.size));
+ 	if (!m_backing.self)
+ 		return allocGMRBacking();
+-	if (m_gpu_presentation)
+-		bzero(m_backing.self, m_backing.size);
++	/* SnowBridge: VRAM blocks are recycled between processes and mapped into them (size is page rounded and the
++	 * allocator's minimum block is a page, so this stays inside the block) */
++	bzero(m_backing.self, m_backing.size);
+ 	m_backing.offset = reinterpret_cast<vm_offset_t>(m_backing.self) - CLIENT_ADDR_TO_UINTPTR_T(m_screenInfo.client_addr);
+ 	SFLog(2, "%s[%#x]: m_backing.offset is %#lx\n", __FUNCTION__, m_wID, FMT_LU(m_backing.offset));
+ 	m_backing.vtb.gmr_id = GMR_VRAM();
