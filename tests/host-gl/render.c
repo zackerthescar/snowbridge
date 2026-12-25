@@ -439,6 +439,85 @@ static void t_iosurface_texture(struct W *w, uint32_t c)
     w_op(w, c, DG_OP_viewport, 0, 0, WID, HEI);
     expect_no_error(w, c, "iosurface texture");
 }
+/* One test per write path into an IOSurface-bound texture: render green through <path> into the attached surface texture, then
+ * read it back through the guest-visible CPU path (FLUSH_IOSURFACE_STATE + READ_IOSURFACE_TEXTURE), which locks the surface and
+ * therefore needs the compat layer to know the texture is the GPU writer.  A missed write path returns the stale (black) memory. */
+enum { WP_CLEAR, WP_QUAD, WP_RECTF, WP_LIST, WP_DRAWARRAYS, WP_TEXSUB, WP_COUNT };
+static const char *const wp_name[] = { "clear", "begin/end quad", "rectf", "display list", "client-array draw", "tex_sub_image2D" };
+static void t_iosurface_write_path(struct W *w, uint32_t parent, int path)
+{
+    uint32_t c = w_create(w, parent, 24, 0, 0, 0); if (!c) { CHECK(c != 0); return; }
+    w_resize(w, c, WID, HEI); setup2d(w, c); clear(w, c, 0, 0, 0);
+    uint32_t tex = w_gen1(w, c, DG_OP_gen_textures);
+    w_op(w, c, DG_OP_bind_texture, GL_TEXTURE_RECTANGLE, tex, 0, 0);
+    uint32_t black[16] = { 0 };
+    struct pk p; pk_init(&p); p.a[0] = GL_RGBA8; p.a[1] = 4; p.a[2] = 4; p.a[3] = 16; pk_ptr(&p, 4, black, sizeof black);
+    p.a[4] = 0; memcpy(p.d, black, sizeof black);
+    struct DGReply r = w_send(w, DG_IOSURFACE_TEXTURE, c, DG_REPLY | DG_INPUT_ONLY, p.a, p.d, sizeof black, NULL);
+    CHECK(!r.error && r.result == 1);
+    uint32_t fbo = w_gen1(w, c, DG_OP_gen_framebuffers_EXT);
+    w_op(w, c, DG_OP_bind_framebuffer_EXT, 0x8D40, fbo, 0, 0);
+    w_op(w, c, DG_OP_framebuffer_texture2D_EXT, 0x8D40, 0x8CE0, GL_TEXTURE_RECTANGLE, tex);
+    w_op(w, c, DG_OP_viewport, 0, 0, 4, 4);
+    w_op(w, c, DG_OP_disable, GL_TEXTURE_RECTANGLE, 0, 0, 0);
+    w_op(w, c, DG_OP_color4f, A_f(0), A_f(1), A_f(0), A_f(1));
+    switch (path) {
+    case WP_CLEAR: clear(w, c, 0, 1, 0); break;
+    case WP_QUAD: quad(w, c, 4, 4); break;
+    case WP_RECTF: w_op(w, c, DG_OP_rectf, A_f(-1), A_f(-1), A_f(1), A_f(1)); break;
+    case WP_LIST:
+        w_op(w, c, DG_OP_new_list, 1, GL_COMPILE, 0, 0); quad(w, c, 4, 4); w_op(w, c, DG_OP_end_list, 0, 0, 0, 0);
+        w_op(w, c, DG_OP_call_list, 1, 0, 0, 0); break;
+    case WP_DRAWARRAYS: {
+        const float v[6] = { -1, -1, 3, -1, -1, 3 };
+        struct DGVertexArray d = { .slot = 0, .size = 2, .type = GL_FLOAT, .pointer = 40 + 1, .bytes = sizeof v };
+        struct pk q; pk_init(&q); q.a[0] = GL_TRIANGLES; q.a[2] = 3; q.a[8] = 1; pk_ptr(&q, 6, &d, sizeof d); pk_ptr(&q, 9, v, sizeof v);
+        q.a[9] = 0; pk_send(w, DG_DRAW, c, 0, &q, NULL); break; }
+    case WP_TEXSUB: {
+        uint32_t green[16]; for (int i = 0; i < 16; ++i) green[i] = 0xFF00FF00u;     /* BGRA words: opaque green */
+        struct pk q; pk_init(&q); q.a[0] = GL_TEXTURE_RECTANGLE; q.a[1] = 0; q.a[2] = 0; q.a[3] = 0; q.a[4] = 4; q.a[5] = 4;
+        q.a[6] = 0x80E1; q.a[7] = 0x8367; pk_ptr(&q, 8, green, sizeof green); pk_send(w, DG_OP_tex_sub_image2D, c, 0, &q, NULL); break; }
+    }
+    struct DGIosurfaceWrite wr[8]; memset(wr, 0, sizeof wr);
+    uint64_t fa[16] = { 0, 0, 8 }; struct pk f; pk_init(&f); memcpy(f.a, fa, sizeof fa); pk_ptr(&f, 1, wr, sizeof wr);
+    uint8_t fo[sizeof wr + 8]; r = pk_send(w, DG_FLUSH_IOSURFACE_STATE, c, DG_REPLY | DG_OUTPUT_ONLY, &f, fo);
+    unsigned count = (unsigned)(r.result >> 32); memcpy(wr, fo + (f.a[1] - 1), sizeof wr);
+    uint64_t serial = 0; for (unsigned i = 0; i < count && i < 8; ++i) if (wr[i].texture == tex) serial = wr[i].serial;
+    ++g_checks; if (!serial) { ++g_fail; fprintf(stderr, "FAIL write path '%s': no write serial reported\n", wp_name[path]); }
+    uint8_t back[64]; memset(back, 0xEE, sizeof back);
+    uint64_t ra[16] = { tex, serial, 4, 4, 16, 1, 4 };
+    r = w_send(w, DG_READ_IOSURFACE_TEXTURE, c, DG_REPLY | DG_OUTPUT_ONLY, ra, NULL, 64, back);
+    int ok = !r.error && r.result == 1 && back[0] == 0 && back[1] == 255 && back[2] == 0 && back[60] == 0 && back[61] == 255;
+    ++g_checks; if (!ok) { ++g_fail; fprintf(stderr, "FAIL write path '%s': surface memory after GPU write: err=%u res=%llu first px %02x %02x %02x %02x\n",
+        wp_name[path], r.error, (unsigned long long)r.result, back[0], back[1], back[2], back[3]); }
+    w_op(w, c, DG_OP_bind_framebuffer_EXT, 0x8D40, 0, 0, 0);
+    w_send(w, DG_DESTROY, c, 0, NULL, NULL, 0, NULL);
+}
+static void t_iosurface_write_paths(struct W *w, uint32_t parent) { for (int i = 0; i < WP_COUNT; ++i) t_iosurface_write_path(w, parent, i); }
+static void t_native_renderers(struct W *w, uint32_t c)
+{
+    /* Legacy contexts have a hardware screen and a second (generic-software, GPU-executed alias) recovery screen */
+    struct DGReply r = w_call(w, c, DG_NATIVE_RENDERERS, 0, 0, 0, 0);
+    uint32_t flags = (uint32_t)(r.result >> 32), renderer = (uint32_t)r.result;
+    printf("native renderers: error=%u flags=0x%x renderer=0x%x\n", r.error, flags, renderer);
+    CHECK(!r.error && (flags & DG_NATIVE_HARDWARE) && (flags & DG_NATIVE_SOFTWARE) && !(flags & DG_NATIVE_CURRENT_SOFTWARE));
+    /* switch to the software screen, render + read back identically, switch back */
+    clear(w, c, 0, 0, 0); setup2d(w, c);
+    r = w_call(w, c, DG_SELECT_NATIVE_RENDERER, 1, 0, 0, 0);
+    flags = (uint32_t)(r.result >> 32);
+    CHECK(!r.error && (flags & DG_NATIVE_CURRENT_SOFTWARE) && (uint32_t)r.result == 0x00020400);
+    w_op(w, c, DG_OP_color4f, A_f(0), A_f(0), A_f(1), A_f(1));
+    w_op(w, c, DG_OP_begin, GL_QUADS, 0, 0, 0);
+    w_op(w, c, DG_OP_vertex2f, A_f(-1), A_f(-1), 0, 0); w_op(w, c, DG_OP_vertex2f, A_f(1), A_f(-1), 0, 0);
+    w_op(w, c, DG_OP_vertex2f, A_f(1), A_f(1), 0, 0); w_op(w, c, DG_OP_vertex2f, A_f(-1), A_f(1), 0, 0);
+    w_op(w, c, DG_OP_end, 0, 0, 0, 0);
+    read_back(w, c); CHECK_PX(32, 24, 0, 0, 255, "software screen render");
+    r = w_call(w, c, DG_SELECT_NATIVE_RENDERER, 0, 0, 0, 0);
+    flags = (uint32_t)(r.result >> 32);
+    CHECK(!r.error && !(flags & DG_NATIVE_CURRENT_SOFTWARE) && (uint32_t)r.result == renderer);
+    read_back(w, c); CHECK_PX(32, 24, 0, 0, 255, "hardware screen after switch back");
+    expect_no_error(w, c, "native renderers");
+}
 static void t_read_rect(struct W *w, uint32_t c)
 {
     clear(w, c, 0, 0, 0); setup2d(w, c);
@@ -541,6 +620,8 @@ int main(int argc, char **argv)
     t_surface_float(&w, c);
     t_dxt(&w, c);
     t_iosurface_texture(&w, c);
+    t_iosurface_write_paths(&w, c);
+    t_native_renderers(&w, c);
     t_present_mirror(&w, c, lib);
     t_read_rect(&w, c);
     t_renderer_memory(&w, c);

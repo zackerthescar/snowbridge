@@ -23,7 +23,7 @@ in-process API and compare pixels. NVIDIA: all pass; Mesa radeonsi: all pass; AS
 ## Compat layer (src/host/compat)
 * `cgl_egl.c` — CGL on EGL: one EGLDisplay on a chosen EGL device (EGL_EXT_platform_device), surfaceless contexts, EGL share
   groups = CGL share groups, one current context per thread. Legacy profile = desktop **compatibility** profile (highest the
-  driver gives), 3_2_Core -> core 3.2+, GL4_Core -> core 4.1+. One virtual screen (the real GPU; no fake software renderer).
+  driver gives), 3_2_Core -> core 3.2+, GL4_Core -> core 4.1+. One virtual screen (the real GPU; (see 'Software recovery virtual screen' below)).
   Renderer IDs: NVIDIA 0x22400, Mesa 0x21C00, software 0x20400; VRAM size only if the kernel reports it (never invented).
   `SBCGLShareGroupGetEGL` / `SnowBridgeCLResolveGLShareGroup` give OpenCL the EGLDisplay/EGLContext of a share group.
 * `cgl_iosurface.c`, `iosurface.c` — IOSurface = refcounted mmap block (stride aligned to 64 B like Apple), bound to
@@ -165,3 +165,15 @@ registered framebuffer (bounds-checked; refused otherwise), and calls `dirty(opa
 SNOWBRIDGE_GL_OPLOG (every op + reply), SNOWBRIDGE_GL_DUMP=<trigger file> (per-draw framebuffer/texture non-zero% dump while the file
 exists), SNOWBRIDGE_GL_UPLOADLOG, SNOWBRIDGE_GL_KHR_DEBUG, SNOWBRIDGE_GL_REBIND, SNOWBRIDGE_ARB_PLAIN, SNOWBRIDGE_ATTACH_WRITER (old model),
 SNOWBRIDGE_GL_CAPTURE=<prefix> (+ tests/host-gl/replay.c, partial), SNOWBRIDGE_PRESENT_TIMEOUT_MS.
+
+## Software recovery virtual screen (compat alias)
+Legacy-profile pixel formats without `kCGLPFANoRecovery` now report TWO virtual screens, like CGL: screen 0 = the host GPU (accelerated,
+real renderer id), screen 1 = "generic software" (kCGLRendererGenericFloatID 0x00020400, `kCGLPFAAccelerated` = 0).  **Screen 1 executes
+on the same host GPU context** (a compatibility alias, not a software rasterizer: a real llvmpipe context cannot share objects with the
+NVIDIA/Mesa GPU context, and VIM needs one context whose virtual screens share all objects); every operation really works, only the
+renderer identity and the accelerated flag differ.  `CGLSetVirtualScreen`, `CGLGetParameter(kCGLCPCurrentRendererID)`, `CGLDescribePixelFormat`
+and `DG_NATIVE_RENDERERS` / `DG_SELECT_NATIVE_RENDERER` are consistent for both (tests/host-gl/render.c `t_native_renderers`).
+GL_RENDERER/GL_VENDOR strings stay the honest host strings.  `SNOWBRIDGE_GL_SOFTWARE_SCREEN=0` removes the second screen; it is logged once.
+Why it exists: without DG_NATIVE_SOFTWARE the guest's CGL fills the missing recovery screen with Apple's stock GLEngine, which answers
+`kCGLBadState` to CGLTexImagePBuffer's per-screen gliSetInteger; Core Image then fell back to CPU bitmaps from a stale FBO texture
+(root cause found by the opencl agent with DTrace).  With the alias screen cifilters.py matches the software renderer on 41/41 filters (mean 0.053).

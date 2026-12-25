@@ -220,12 +220,13 @@ CGLError CGLChoosePixelFormat(const CGLPixelFormatAttribute *a, CGLPixelFormatOb
     if (!a || !pix || !npix) return kCGLBadValue;
     *pix = NULL; *npix = 0;
     struct sb_pixfmt pf = { .profile = kCGLOGLPVersion_Legacy };
-    int want_accel = 0, renderer = 0;
+    int want_accel = 0, renderer = 0, no_recovery = 0;
     for (; *a; ++a) {
         switch (*a) {
         case kCGLPFAAccelerated: want_accel = 1; break;
+        case kCGLPFANoRecovery: no_recovery = 1; break;
         case kCGLPFAAllowOfflineRenderers: case kCGLPFASupportsAutomaticGraphicsSwitching: case kCGLPFADoubleBuffer:
-        case kCGLPFANoRecovery: case kCGLPFAAllRenderers: case kCGLPFAMinimumPolicy: case kCGLPFAMaximumPolicy:
+        case kCGLPFAAllRenderers: case kCGLPFAMinimumPolicy: case kCGLPFAMaximumPolicy:
         case kCGLPFAClosestPolicy: case kCGLPFABackingStore: case kCGLPFACompliant: case kCGLPFAColorFloat:
         case kCGLPFAAuxDepthStencil: case kCGLPFAStereo: case kCGLPFAOffScreen: case kCGLPFAFullScreen:
         case kCGLPFAWindow: case kCGLPFAPBuffer: case kCGLPFAMultisample: case kCGLPFASupersample:
@@ -246,7 +247,15 @@ CGLError CGLChoosePixelFormat(const CGLPixelFormatAttribute *a, CGLPixelFormatOb
     if (!p->ok) return kCGLNoError;                                       /* no GL at all: no format matches */
     pf.accelerated = !sb_egl_device_is_software();
     pf.renderer = sb_egl_renderer_id();
-    pf.screens = 1;
+    /* Like CGL, a Legacy format without kCGLPFANoRecovery gets a second, non-accelerated "recovery" virtual screen (generic
+     * software renderer) behind the accelerated one.  VIM's executor and Core Image count on it (DG_NATIVE_SOFTWARE: without it the
+     * guest's CGL fills the missing recovery screen with Apple's stock engine, whose failure answers make Core Image fall back to
+     * CPU bitmaps).  Selecting it keeps executing on the same host GPU context (an alias): only the renderer identity changes. */
+    static int soft_screen = -1;
+    if (soft_screen < 0) { const char *e = getenv("SNOWBRIDGE_GL_SOFTWARE_SCREEN"); soft_screen = !(e && !strcmp(e, "0"));
+        SB_LOG("software recovery virtual screen (GPU-executed alias, renderer 0x20400): %s\n", soft_screen ? "on" : "off (SNOWBRIDGE_GL_SOFTWARE_SCREEN=0)");
+        if (soft_screen) fprintf(stderr, "snowbridge-gl: Legacy pixel formats get a second 'generic software' virtual screen that executes on the host GPU (compat alias)\n"); }
+    pf.screens = (soft_screen && pf.profile == kCGLOGLPVersion_Legacy && !no_recovery) ? 2 : 1;
     if (want_accel && !pf.accelerated && !getenv("SNOWBRIDGE_GL_DEVICE")) return kCGLNoError;
     if (renderer && renderer != pf.renderer) return kCGLNoError;          /* only our one renderer exists */
     if (pf.profile == kCGLOGLPVersion_Legacy && p->is_core_only) return kCGLNoError;
@@ -261,8 +270,8 @@ CGLError CGLDescribePixelFormat(CGLPixelFormatObj pix, GLint n, CGLPixelFormatAt
     if (!pix || !v) return kCGLBadPixelFormat;
     if (n < 0 || n >= pix->pf.screens) return kCGLBadValue;
     switch (attrib) {
-    case kCGLPFAAccelerated: *v = pix->pf.accelerated; break;
-    case kCGLPFARendererID: *v = pix->pf.renderer; break;
+    case kCGLPFAAccelerated: *v = n == 0 ? pix->pf.accelerated : 0; break;
+    case kCGLPFARendererID: *v = n == 0 ? pix->pf.renderer : 0x00020400 /* kCGLRendererGenericFloatID */; break;
     case kCGLPFAOpenGLProfile: *v = pix->pf.profile; break;
     case kCGLPFADepthSize: *v = pix->pf.depth; break;
     case kCGLPFAStencilSize: *v = pix->pf.stencil; break;
@@ -452,7 +461,7 @@ CGLError CGLGetParameter(CGLContextObj ctx, CGLContextParameter p, GLint *v)
 {
     if (!ctx || !v) return kCGLBadContext;
     switch (p) {
-    case kCGLCPCurrentRendererID: *v = SB_CTX(ctx)->pf->renderer; return kCGLNoError;
+    case kCGLCPCurrentRendererID: *v = SB_CTX(ctx)->screen == 0 ? SB_CTX(ctx)->pf->renderer : 0x00020400; return kCGLNoError;
     case kCGLCPSwapInterval: *v = 0; return kCGLNoError;
     case kCGLCPHasDrawable: *v = 0; return kCGLNoError;
     case kCGLCPGPUVertexProcessing: case kCGLCPGPUFragmentProcessing: *v = !sb_egl_device_is_software(); return kCGLNoError;

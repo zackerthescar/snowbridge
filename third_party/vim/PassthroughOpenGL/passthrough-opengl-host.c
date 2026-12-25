@@ -99,6 +99,10 @@ static int DGMachHostTransfer(void *buffer,size_t bytes,int writing)
 #endif
 #include "passthrough-opengl-wire.h"
 #ifdef __linux__
+static int SBOplogEnabled(void);
+#endif
+
+#ifdef __linux__
 #include "snowbridge-policy.h" /* SnowBridge capability audit */
 #endif
 #ifdef SNOWBRIDGE_NO_OPENCL
@@ -3067,7 +3071,7 @@ respond:
     }
     m->flags=original_flags;
 #ifdef __linux__
-    if((m->flags&DG_REPLY) && getenv("SNOWBRIDGE_GL_OPLOG")){
+    if((m->flags&DG_REPLY) && SBOplogEnabled()){
         unsigned w[3]={0,0,0};if(reply.bytes>=4)memcpy(&w[0],m+1,reply.bytes<12?reply.bytes:12);
         fprintf(stderr,"RP %u ctx=%u err=%x res=%llx n=%u d=%x,%x,%x\n",m->op,m->context,reply.error,(unsigned long long)reply.result,reply.bytes,w[0],w[1],w[2]);
     }
@@ -3119,6 +3123,7 @@ static void SBDumpDraw(const struct DGMessage *m,const char *when)
         vp[0],vp[1],vp[2],vp[3],100.0*nz/n,sum[0]/n,sum[1]/n,sum[2]/n,sum[3]/n,cm[0],cm[1],cm[2],cm[3],sc,sbox[0],sbox[1],sbox[2],sbox[3],bl,prog,fp,texinfo);
 }
 #ifdef __linux__
+static int SBOplogEnabled(void){static int v=-1;if(v<0)v=getenv("SNOWBRIDGE_GL_OPLOG")!=NULL;return v;}
 #include "sb-writeops.h"
 void sb_iosurface_note_draw_after(void);
 static int SBOpMayWrite(uint32_t op){return op<SB_WRITEOPS_N?sb_op_writes[op]:(op==DG_DRAW||op==DG_DRAW_INSTANCED_ARRAYS);}
@@ -3136,17 +3141,19 @@ static int DGInterpret(struct DGInterpreter *s,int fd,struct DGMessage *m)
 static int DGInterpretObserved(struct DGInterpreter *s,int fd,struct DGMessage *m)
 {
 #ifdef __linux__
-    if(getenv("SNOWBRIDGE_GL_DUMP")&&(m->op==DG_OP_end||m->op==DG_OP_clear||m->op==DG_DRAW||m->op==DG_OP_draw_arrays||m->op==DG_OP_draw_elements)){
+    static int sb_env_init,sb_env_dump,sb_env_upload,sb_env_oplog;
+    if(!sb_env_init){sb_env_dump=getenv("SNOWBRIDGE_GL_DUMP")!=NULL;sb_env_upload=getenv("SNOWBRIDGE_GL_UPLOADLOG")!=NULL;sb_env_oplog=getenv("SNOWBRIDGE_GL_OPLOG")!=NULL;sb_env_init=1;}
+    if(sb_env_dump&&(m->op==DG_OP_end||m->op==DG_OP_clear||m->op==DG_DRAW||m->op==DG_OP_draw_arrays||m->op==DG_OP_draw_elements)){
         uint32_t op=m->op;int r=DGInterpretUntraced(s,fd,m);
         struct DGHostContext *hc=NULL;(void)hc;SBDumpDraw(m,"after");(void)op;return r;
     }
-    if(getenv("SNOWBRIDGE_GL_UPLOADLOG")&&(m->op==DG_OP_tex_image2D||m->op==DG_OP_tex_sub_image2D)&&m->bytes){
+    if(sb_env_upload&&(m->op==DG_OP_tex_image2D||m->op==DG_OP_tex_sub_image2D)&&m->bytes){
         const unsigned char *d=(const unsigned char *)(m+1);size_t nz=0,n=m->bytes;for(size_t i=0;i<n;++i)nz+=d[i]!=0;
         GLint rl=0,al=0,cs=0;glGetIntegerv(GL_UNPACK_ROW_LENGTH,&rl);glGetIntegerv(GL_UNPACK_ALIGNMENT,&al);glGetIntegerv(0x85B2,&cs);glGetError();
         fprintf(stderr,"UPLOAD op=%u ctx=%u bytes=%u nz=%.1f%% args=%llx,%llx,%llx,%llx,%llx,%llx,%llx unpack: rowlen=%d align=%d client_storage=%d\n",m->op,m->context,m->bytes,100.0*nz/n,
             (unsigned long long)m->args[0],(unsigned long long)m->args[1],(unsigned long long)m->args[2],(unsigned long long)m->args[3],(unsigned long long)m->args[4],(unsigned long long)m->args[5],(unsigned long long)m->args[6],rl,al,cs);
     }
-    if(getenv("SNOWBRIDGE_GL_OPLOG")){
+    if(sb_env_oplog){
         fprintf(stderr,"OP %u ctx=%u fl=%x b=%u a=%llx,%llx,%llx,%llx,%llx\n",m->op,m->context,m->flags,m->bytes,(unsigned long long)m->args[0],
             (unsigned long long)m->args[1],(unsigned long long)m->args[2],(unsigned long long)m->args[3],(unsigned long long)m->args[4]);
     }

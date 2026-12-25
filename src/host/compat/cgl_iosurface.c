@@ -201,11 +201,14 @@ static struct SBSurfaceBinding *find_binding(struct sb_group *g, GLuint tex)
 }
 /* Serialises every walk/unlink/free of binding lists across streams (guest processes run on different threads). Recursive. */
 static pthread_mutex_t g_bl = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+static int g_ndirty;                /* bindings with dirty==1 (GPU-rendered, not yet pulled) */
+static int g_nbind;                 /* live bindings in the whole process: lets draw hooks return at once when no IOSurface texture exists */
 static void unlink_binding(struct SBSurfaceBinding *b)     /* group->lock held */
 {
     struct SBSurfaceBinding **p = &b->group->bindings;
     while (*p && *p != b) p = &(*p)->next_in_group;
-    if (*p) *p = b->next_in_group;
+    if (b->dirty) { b->dirty = 0; __atomic_sub_fetch(&g_ndirty, 1, __ATOMIC_RELAXED); }
+    if (*p) { *p = b->next_in_group; __atomic_sub_fetch(&g_nbind, 1, __ATOMIC_RELAXED); }
     struct __IOSurface *s = b->surface;
     pthread_mutex_lock(&s->mutex);
     for (struct SBSurfaceBinding **q = &s->bindings; *q; q = &(*q)->next_in_surface) if (*q == b) { *q = b->next_in_surface; break; }
@@ -246,7 +249,7 @@ int sb_iosurface_before_lock(struct __IOSurface *s)
     SB_LOG("IOSurface %u: pull rc=%d changed=%d\n", s->id, rc, o.changed);
     if (rc) { SB_LOG("IOSurface %u: pulling GPU data failed\n", s->id); return -1; }
     if (o.changed) { mark_changed(s); w->seen_seq = s->seq; }
-    w->dirty = 0;
+    if (w->dirty) { w->dirty = 0; __atomic_sub_fetch(&g_ndirty, 1, __ATOMIC_RELAXED); }
     return 0;
 }
 void sb_iosurface_after_unlock(struct __IOSurface *s, int wrote)
@@ -318,7 +321,7 @@ CGLError CGLTexImageIOSurface2D(CGLContextObj ctx, GLenum target, GLenum interna
     pthread_mutex_lock(&g->lock);
     struct SBSurfaceBinding *old = find_binding(g, (GLuint)tex);
     if (old) unlink_binding(old);
-    b->next_in_group = g->bindings; g->bindings = b;
+    b->next_in_group = g->bindings; g->bindings = b; __atomic_add_fetch(&g_nbind, 1, __ATOMIC_RELAXED);
     pthread_mutex_lock(&surface->mutex); b->next_in_surface = surface->bindings; surface->bindings = b; pthread_mutex_unlock(&surface->mutex);
     pthread_mutex_unlock(&g->lock);
     if (old) { CFRelease(old->surface); free(old); }
@@ -352,7 +355,7 @@ static void mark_writer(struct SBSurfaceBinding *b)
 {
     if (!b || b->ycbcr || coherence_off()) return;           /* a converted YCbCr texture is read-only */
     struct __IOSurface *s = b->surface;
-    b->dirty = 1;
+    if (!b->dirty) { b->dirty = 1; __atomic_add_fetch(&g_ndirty, 1, __ATOMIC_RELAXED); }
     if (s->gpu_writer == b) return;                           /* already the writer: nothing changes */
     if (b->seen_seq < s->seq) refresh_if_stale(b);
     SB_LOG("IOSurface %u: texture %u is now the GPU writer\n", s->id, b->texture);
@@ -435,8 +438,10 @@ static void attach_hook(GLenum textarget, GLuint texture)
 }
 /* Called (before) every draw/clear/copy: the IOSurface textures attached to the bound draw FBO become the writers. */
 static __thread struct { CGLContextObj ctx; GLint fbo; unsigned gen; GLuint tex[8]; int n; } tls_dc;
+static void check_sampled_readers(void);
 void sb_iosurface_note_draw(void)
 {
+    if (!__atomic_load_n(&g_nbind, __ATOMIC_RELAXED)) return;
     CGLContextObj cur = CGLGetCurrentContext(); if (!cur || coherence_off()) return;
     struct sb_group *g = SB_CTX(cur)->group;
     if (!__atomic_load_n(&g->bindings, __ATOMIC_RELAXED)) return;      /* no IOSurface textures in this group */
@@ -454,10 +459,12 @@ void sb_iosurface_note_draw(void)
         glGetError();
     }
     for (int i = 0; i < tls_dc.n; ++i) { struct SBSurfaceBinding *b = current_binding(tls_dc.tex[i]); if (b) mark_writer(b); }
+    check_sampled_readers();
 }
 /* Same marking after the fact (generic dispatcher safety net): the draw already happened, so never refresh b from memory here. */
 void sb_iosurface_note_draw_after(void)
 {
+    if (!__atomic_load_n(&g_nbind, __ATOMIC_RELAXED)) return;
     CGLContextObj cur = CGLGetCurrentContext(); if (!cur || coherence_off() || SB_CTX(cur)->in_begin) return;
     struct sb_group *g = SB_CTX(cur)->group;
     if (!__atomic_load_n(&g->bindings, __ATOMIC_RELAXED)) return;
@@ -477,12 +484,31 @@ void sb_iosurface_note_draw_after(void)
     for (int i = 0; i < tls_dc.n; ++i) {
         struct SBSurfaceBinding *b = current_binding(tls_dc.tex[i]);
         if (!b || b->ycbcr) continue;
-        struct __IOSurface *s = b->surface; b->dirty = 1;
+        struct __IOSurface *s = b->surface; if (!b->dirty) { b->dirty = 1; __atomic_add_fetch(&g_ndirty, 1, __ATOMIC_RELAXED); }
         if (s->gpu_writer == b) continue;
         if (s->gpu_writer) sb_iosurface_before_lock(s);     /* previous writer's data -> memory before this one takes over */
         pthread_mutex_lock(&s->mutex); s->gpu_writer = b; pthread_mutex_unlock(&s->mutex);
         SB_LOG("IOSurface %u: texture %u is now the GPU writer (dispatcher safety net)\n", s->id, b->texture);
     }
+}
+/* A reader that never re-binds: before a draw, sampled rect textures (units 0-3) whose surface has a dirty writer other than the
+ * sampled texture are brought up to date (pull the writer, refresh the reader). Only runs while some binding is dirty. */
+static void check_sampled_readers(void)
+{
+    if (!__atomic_load_n(&g_ndirty, __ATOMIC_RELAXED)) return;
+    GLint unit = 0; glGetIntegerv(GL_ACTIVE_TEXTURE, &unit);
+    for (int u = 0; u < 4; ++u) {
+        glActiveTexture(GL_TEXTURE0 + u);
+        GLint t = 0; glGetIntegerv(GL_TEXTURE_BINDING_RECTANGLE, &t);
+        if (!t) continue;
+        struct SBSurfaceBinding *b = current_binding((GLuint)t);
+        if (!b || b->ycbcr) continue;
+        struct __IOSurface *s = b->surface;
+        struct SBSurfaceBinding *w = s->gpu_writer;
+        if (w && w != b && w->dirty) { sb_iosurface_before_lock(s); }
+        if (b->seen_seq < s->seq && s->gpu_writer != b) refresh_if_stale(b);
+    }
+    glActiveTexture((GLenum)unit);
 }
 void sb_hook_glClear(GLbitfield mask) { sb_iosurface_note_draw(); glClear(mask); }
 void sb_hook_glDrawArrays(GLenum m, GLint f, GLsizei c) { sb_iosurface_note_draw(); glDrawArrays(m, f, c); }
