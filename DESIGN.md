@@ -32,3 +32,17 @@ from the executor `.so` (absent => no hook). The library may write BGRA rows int
 thread; `dirty()` only coalesces the rectangle and schedules a BH, which calls `vmsvga_update_rect` under the BQL (a pitch that
 differs from the mode's pitch forces a full refresh). On unrealize the device calls `SBDisplayRegister(NULL,0,NULL,NULL)`; after
 it returns the library must not call `dirty()` again or touch `vram`. Used for the VIM "GPU presentation" path (`GPU_PRESENT=1`).
+
+## Asynchronous stream waits (device <-> our VMsvga2Accel, optional capability)
+A stream op must not hold a vCPU while the host GPU works: a vCPU inside a PIO exit answers no IPIs, other CPUs stall, and XNU
+panics (pmap_flush_tlbs / spinlock timeout, 750 ms on SL). Measured: one 1.0 s clFinish panics an SMP=2 SL guest.
+- New read-only capability register (unused index) with its own magic. Absent or old kext => today's synchronous behaviour, so
+  VIM's prebuilt kexts keep working and our kext keeps working on a device without it.
+- Hybrid: the device waits for the reply synchronously for a short budget (default ~200 us, tunable property). Most round trips
+  take 3-10 us, so the fast path is unchanged. When the budget expires the op returns PENDING (distinct result code, never a valid
+  length) and the wait continues on a host thread that owns a reference to the stream, never on the vCPU.
+- Completion: data is held in host memory, a completion record is queued and the device raises its (level) interrupt. The kext
+  sleeps the calling thread (interruptible=false for in-flight data ownership, bounded re-check) and fetches the result with a
+  second op. Results are only written to guest memory by that fetch, under the BQL, after re-validating ranges and epoch/token.
+- One pending op per stream. Close, reset, process death and guest reboot cancel the host wait and must wake the sleeper.
+- The kext must hold no lock that other clients or WindowServer need while it sleeps.
