@@ -1,6 +1,6 @@
 # OpenCL (agent "opencl")
 
-Status: Part A (host executor) done and tested; Part B (guest framework) in progress.
+Status: Part A (host executor) done and tested; Part B guest framework built, installed and verified on SL 10.6.3 and Lion 10.7.5 (CPU fallback path, 32+64 bit); GPU end-to-end waits for the device/executor.
 
 ## Part A: host executor (`third_party/vim/PassthroughOpenCL/passthrough-opencl-host.c`)
 
@@ -60,3 +60,27 @@ the guest client falls back to its stock CPU OpenCL). The selection is logged on
 * `clCreateFromGL*` take GL object names as the guest sent them; correct only if the GL executor keeps guest
   names as host names (or the executor translates before calling). Moot until GL sharing is available.
 * ASAN cannot be used with the NVIDIA driver (use `SAN=-fsanitize=address` with Mesa/pocl only).
+
+## Part B: guest framework
+
+### Toolchain (`guest/toolchain/build.sh`, also usable for rebuilding GL guest pieces)
+`nix develop -c guest/toolchain/build.sh` (about 30 s, reproducible from scratch, tested into a fresh dir):
+1. extracts `MacOSX10.6.sdk` from the user's 10.6.3 DVD image (`SB_SL_DVD`, default KiloScale `sl-install.img`) with 7zz + xar + cpio (MacOSX10.6.pkg is enough; DevSDK/OpenGLSDK are not needed);
+2. builds Apple ld64-253.9 + lipo/nm/strip/install_name_tool/ar from tpoechtrager/cctools-port (pinned commit; git clone needs network once). i386 and x86_64, emits LC_SEGMENT_SPLIT_INFO. otool is not built (needs libobjc2); use `llvm-objdump --macho --private-headers`, `llvm-nm`;
+3. wrappers `.build/toolchain/bin/sb-cc` (x86_64) / `sb-cc32` (i386): dev-shell clang `-target <arch>-apple-macosx${SB_MIN:-10.6} -isysroot SDK --ld-path=ld64`. `. .build/toolchain/env.sh` puts them in PATH. Plain clang driver link works (`-framework`, `-dynamiclib`, `-Wl,-reexported_symbols_list`).
+Apple's own gcc-4.2/ld cannot run on Linux; the Linux clang + ld64 route needs no VM.
+OpenCL headers: the 10.6 SDK only has OpenCL 1.0, the client needs 1.2 + Apple extensions, so `guest/opencl/include/OpenCL/` shims Khronos headers (from the dev shell's opencl-headers) plus the Apple names. `CL_IOSURFACE_REF_APPLE`'s value is a guess (only used by an export that Apple's 10.6/10.7 do not have).
+
+### Framework (`guest/opencl/build.sh [check]`) -> `guest/work/opencl/`
+`OpenCL-10.6`, `OpenCL-10.7` (fat x86_64+i386, install name .../OpenCL.framework/Versions/A/OpenCL, split-seg), `cltest` (+`-i386`,`-x86_64`). 10.7 variant re-exports the 41 `_gcl*` symbols from OpenCS.
+`check-exports.sh`: exports vs Apple's own binaries extracted from KiloScale `sl-hfs.img`/`lion-hfs.img`: SL 79/79 and Lion 131/131 present for both archs (ours: 116 / 157 exports; extras are the OpenCL 1.1/1.2 API and Apple's later extensions). Note Apple 10.6/10.7 have no separate OpenCS file: our install creates it (below).
+
+### Install (`guest/opencl/install.sh install|uninstall|status`, over ssh)
+Keeps `OpenCL.apple` (pristine), creates `OpenCS` = Apple's binary with LC_ID_DYLIB patched to .../OpenCS (same length, avoids two images with one install name), puts ours at `OpenCL`, then `update_dyld_shared_cache -force` (OpenCL stays in the cache: it is listed in the new .map for both archs; no eject of AppKit/QuartzCore). Takes ~10 s for SL, ~10 s Lion here.
+
+### Test VM / program
+`guest/opencl/run-vm.sh` (own overlay `guest/work/cl/<os>.qcow2`, own OVMF vars/ESP/QMP, ssh 2290 sl / 2291 lion, 8G scope), `guest/opencl/ssh.sh`. `tests/guest-cl/cltest.c` is a plain OpenCL 1.0 app built with the 10.6 SDK headers: device listing, 4 MiB vector add, in-place kernel, sub-range read, __local reduction, 2D image kernels + readback, error codes, build log.
+
+### Results so far (stock VGA VM, no passthrough, so Apple's CPU OpenCL answers through OpenCS)
+* SL 10.6.3 and Lion 10.7.5, 64-bit and 32-bit `cltest -a`: every check on the CPU device passes (32 passed); the only failure is the intended "a GPU device is present" (no GPU stream in that VM). That proves: framework loads in both archs, symbol resolution, OpenCS fallback, `_gcl` re-export, dyld cache.
+* GPU path end-to-end: pending the QEMU device + executor with `libOpenCL` linked and a VM using `VIM=1`.
