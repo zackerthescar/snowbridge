@@ -228,3 +228,8 @@ Not covered: GL UI liveness (the GL delay also holds back WindowServer), real GP
 cancellation by killing a waiting process (device reported it; not run here), Lion's sleep/wake or guest reboot with a wait
 pending. Three faults of the test itself were fixed on the way (a focus-dependent UI probe, a global delay that froze the
 compositor, a probe that landed in the delayed GL setup), so earlier "ui-frozen" / "probe missed" rows are not results.
+
+### Rerun on the final async build (close action, 8 ms spin-poll; kext 1.2.8 from guest/kext/prebuilt, no override)
+QEMU sha d3f1e8bb..., executor from the working tree of 992892d (uncommitted at the time). `longwork.py sl` and `lion`:
+**28/28 pass on each**, no panic, no skip, no host Xid. Second-thread stall at most 0.04 s; UI live during CL waits up
+to 20 s (Apple menu 0.10-0.15 s); GL waits now last the requested time (one delayed command, was two).
