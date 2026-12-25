@@ -8,6 +8,7 @@
 #include <string.h>
 #include <stdio.h>
 
+void sb_zero_after_teximage(GLenum target, GLint level, const void *pixels);
 #define GL_PACK_ROW_BYTES_APPLE_SB 0x8A15
 #define GL_UNPACK_ROW_BYTES_APPLE_SB 0x8A16
 #define GL_UNPACK_CLIENT_STORAGE_APPLE_SB 0x85B2
@@ -72,9 +73,9 @@ void sb_hook_glGetBooleanv(GLenum p, GLboolean *v) { if (apple_pname(p)) *v = ge
 /* ---- transfer wrappers ---- */
 #define RB(pack, fmt, type, call) do { struct sb_rb rb; if (sb_rb_begin(pack, fmt, type, &rb)) return; call; sb_rb_end(&rb); } while (0)
 void sb_hook_glTexImage1D(GLenum t, GLint l, GLint i, GLsizei w, GLint b, GLenum f, GLenum ty, const void *p)
-{ RB(0, f, ty, glTexImage1D(t, l, i, w, b, f, ty, p)); }
+{ RB(0, f, ty, glTexImage1D(t, l, i, w, b, f, ty, p)); sb_zero_after_teximage(t, l, p); }
 void sb_hook_glTexImage3D(GLenum t, GLint l, GLint i, GLsizei w, GLsizei h, GLsizei d, GLint b, GLenum f, GLenum ty, const void *p)
-{ RB(0, f, ty, glTexImage3D(t, l, i, w, h, d, b, f, ty, p)); }
+{ RB(0, f, ty, glTexImage3D(t, l, i, w, h, d, b, f, ty, p)); sb_zero_after_teximage(t, l, p); }
 void sb_hook_glTexSubImage1D(GLenum t, GLint l, GLint x, GLsizei w, GLenum f, GLenum ty, const void *p)
 { RB(0, f, ty, glTexSubImage1D(t, l, x, w, f, ty, p)); }
 void sb_hook_glTexSubImage3D(GLenum t, GLint l, GLint x, GLint y, GLint z, GLsizei w, GLsizei h, GLsizei d, GLenum f, GLenum ty, const void *p)

@@ -50,6 +50,17 @@ void sb_hook_glCopyPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenu
 void sb_hook_glRectf(GLfloat x1, GLfloat y1, GLfloat x2, GLfloat y2); /* SB_EMULATE glRectf sb_hook_glRectf : GL_VERSION_1_1 */
 void sb_hook_glRecti(GLint x1, GLint y1, GLint x2, GLint y2); /* SB_EMULATE glRecti sb_hook_glRecti : GL_VERSION_1_1 */
 void sb_hook_glBlitFramebufferEXT(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GLint dy0, GLint dx1, GLint dy1, GLbitfield mask, GLenum filter); /* SB_EMULATE glBlitFramebufferEXT sb_hook_glBlitFramebufferEXT : GL_EXT_framebuffer_blit, GL_VERSION_3_0 */
+/* zero-initialised new storage (zero_init.c) */
+void sb_zero_after_teximage(GLenum target, GLint level, const void *pixels);
+void sb_hook_glTexStorage1D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width); /* SB_EMULATE glTexStorage1D sb_hook_glTexStorage1D : GL_VERSION_4_2 */
+void sb_hook_glTexStorage2D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height); /* SB_EMULATE glTexStorage2D sb_hook_glTexStorage2D : GL_VERSION_4_2 */
+void sb_hook_glTexStorage3D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth); /* SB_EMULATE glTexStorage3D sb_hook_glTexStorage3D : GL_VERSION_4_2 */
+void sb_hook_glCompressedTexImage1D(GLenum target, GLint level, GLenum internalformat, GLsizei width, GLint border, GLsizei imageSize, const void *data); /* SB_EMULATE glCompressedTexImage1D sb_hook_glCompressedTexImage1D : GL_VERSION_1_3 */
+void sb_hook_glCompressedTexImage2D(GLenum target, GLint level, GLenum internalformat, GLsizei width, GLsizei height, GLint border, GLsizei imageSize, const void *data); /* SB_EMULATE glCompressedTexImage2D sb_hook_glCompressedTexImage2D : GL_VERSION_1_3 */
+void sb_hook_glCompressedTexImage3D(GLenum target, GLint level, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth, GLint border, GLsizei imageSize, const void *data); /* SB_EMULATE glCompressedTexImage3D sb_hook_glCompressedTexImage3D : GL_VERSION_1_3 */
+void sb_hook_glBufferData(GLenum target, GLsizeiptr size, const void *data, GLenum usage); /* SB_EMULATE glBufferData sb_hook_glBufferData : GL_VERSION_1_5 */
+void sb_hook_glRenderbufferStorageEXT(GLenum target, GLenum internalformat, GLsizei width, GLsizei height); /* SB_EMULATE glRenderbufferStorageEXT sb_hook_glRenderbufferStorageEXT : GL_EXT_framebuffer_object, GL_VERSION_3_0 */
+void sb_hook_glRenderbufferStorageMultisampleEXT(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height); /* SB_EMULATE glRenderbufferStorageMultisampleEXT sb_hook_glRenderbufferStorageMultisampleEXT : GL_EXT_framebuffer_multisample, GL_VERSION_3_0 */
 #ifdef __cplusplus
 }
 #endif

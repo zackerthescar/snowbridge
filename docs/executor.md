@@ -177,3 +177,14 @@ GL_RENDERER/GL_VENDOR strings stay the honest host strings.  `SNOWBRIDGE_GL_SOFT
 Why it exists: without DG_NATIVE_SOFTWARE the guest's CGL fills the missing recovery screen with Apple's stock GLEngine, which answers
 `kCGLBadState` to CGLTexImagePBuffer's per-screen gliSetInteger; Core Image then fell back to CPU bitmaps from a stale FBO texture
 (root cause found by the opencl agent with DTrace).  With the alias screen cifilters.py matches the software renderer on 41/41 filters (mean 0.053).
+
+## Zero-initialised storage (src/host/compat/zero_init.c)
+Apple's GL hands out zeroed storage; desktop drivers hand out whatever the allocator held (measured: a new 64x64 texture read 0xA5 =
+the contents of a texture deleted just before; across guest processes this is an information leak).  Hooks therefore clear, on the GPU:
+glTexImage1D/2D/3D(NULL), glTexStorage1/2/3D (all levels), glCompressedTexImage*(NULL) (zero upload), glBufferData(NULL)
+(glClearBufferData, else map+memset), glRenderbufferStorage[Multisample]EXT (temporary FBO + glClearBuffer*: colour, depth, stencil, multisample),
+glCopyTexImage2D (zeroed level, then CopyTexSubImage of the in-bounds part).  A pending GL error of the application's own call is preserved.
+`SNOWBRIDGE_GL_NO_ZERO_TEXTURES=1` disables all of it (debug).  Cost (bench.c): +0.7 us CPU per 1024x768 glTexImage2D(NULL) on NVIDIA, GPU clear
+is queued asynchronously.  Not covered: multisample textures, glTexBuffer, immutable glBufferStorage, OpenCL buffers/images (opencl executor),
+and VIM's retained-surface pool, whose contents are retained by design within a boot namespace.
+Tests: render.c `t_texture_zero_init` (fails with the pattern 0xA5 when disabled), `t_renderbuffer_zero_init`.

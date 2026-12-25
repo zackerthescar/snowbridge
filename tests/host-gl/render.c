@@ -99,6 +99,41 @@ static void t_texture_zero_init(struct W *w, uint32_t c)
     }
     expect_no_error(w, c, "texture zero init");
 }
+static void t_renderbuffer_zero_init(struct W *w, uint32_t c)
+{
+    /* a new renderbuffer must read zero even right after an identical one was filled and deleted */
+    for (int round = 0; round < 3; ++round) {
+        uint32_t fb = w_gen1(w, c, DG_OP_gen_framebuffers_EXT), rb = w_gen1(w, c, DG_OP_gen_renderbuffers_EXT);
+        w_op(w, c, DG_OP_bind_framebuffer_EXT, 0x8D40, fb, 0, 0);
+        w_op(w, c, DG_OP_bind_renderbuffer_EXT, 0x8D41, rb, 0, 0);
+        w_op(w, c, DG_OP_renderbuffer_storage_EXT, 0x8D41, GL_RGBA8, 64, 64);
+        w_op(w, c, DG_OP_framebuffer_renderbuffer_EXT, 0x8D40, 0x8CE0, 0x8D41, rb);
+        w_op(w, c, DG_OP_viewport, 0, 0, 64, 64);
+        /* read it back through CopyTexImage -> texture -> textured quad on the default drawable */
+        uint32_t tx = w_gen1(w, c, DG_OP_gen_textures);
+        w_op(w, c, DG_OP_bind_texture, GL_TEXTURE_2D, tx, 0, 0);
+        w_op(w, c, DG_OP_tex_parameteri, GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST, 0);
+        w_op(w, c, DG_OP_tex_parameteri, GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST, 0);
+        { struct pk cp; pk_init(&cp); cp.a[0] = GL_TEXTURE_2D; cp.a[1] = 0; cp.a[2] = GL_RGBA8; cp.a[3] = 0; cp.a[4] = 0; cp.a[5] = 8; cp.a[6] = 8; cp.a[7] = 0;
+          pk_send(w, DG_OP_copy_tex_image2D, c, 0, &cp, NULL); }
+        w_op(w, c, DG_OP_bind_framebuffer_EXT, 0x8D40, 0, 0, 0);
+        w_op(w, c, DG_OP_viewport, 0, 0, WID, HEI);
+        setup2d(w, c); clear(w, c, 1, 0, 1);
+        w_op(w, c, DG_OP_enable, GL_TEXTURE_2D, 0, 0, 0);
+        w_op(w, c, DG_OP_tex_envi, GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE, 0);
+        w_op(w, c, DG_OP_color4f, A_f(1), A_f(1), A_f(1), A_f(1));
+        quad(w, c, 1, 1); read_back(w, c);
+        w_op(w, c, DG_OP_disable, GL_TEXTURE_2D, 0, 0, 0);
+        CHECK_PX(32, 24, 0, 0, 0, "fresh renderbuffer reads zero (via CopyTexImage)");
+        w_op(w, c, DG_OP_bind_framebuffer_EXT, 0x8D40, fb, 0, 0);
+        w_op(w, c, DG_OP_viewport, 0, 0, 64, 64);
+        clear(w, c, 1, 1, 1);                                              /* fill with white, then delete: next round reuses the allocation */
+        w_op(w, c, DG_OP_bind_framebuffer_EXT, 0x8D40, 0, 0, 0);
+        struct pk d; pk_init(&d); d.a[0] = 1; uint32_t names[1] = { rb }; pk_ptr(&d, 1, names, sizeof names); pk_send(w, DG_OP_delete_renderbuffers_EXT, c, 0, &d, NULL);
+    }
+    w_op(w, c, DG_OP_viewport, 0, 0, WID, HEI);
+    expect_no_error(w, c, "renderbuffer zero init");
+}
 static void t_rectangle_bgra(struct W *w, uint32_t c)
 {
     setup2d(w, c); clear(w, c, 0, 0, 0);
@@ -649,6 +684,7 @@ int main(int argc, char **argv)
     t_iosurface_write_paths(&w, c);
     t_native_renderers(&w, c);
     t_texture_zero_init(&w, c);
+    t_renderbuffer_zero_init(&w, c);
     t_present_mirror(&w, c, lib);
     t_read_rect(&w, c);
     t_renderer_memory(&w, c);

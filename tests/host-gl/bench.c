@@ -62,6 +62,16 @@ int main(int argc, char **argv)
         { struct DGMessage m = { 0 }; (void)m; } bop(&w, c, DG_OP_vertex2f, A_f(1), A_f(-1)); bop(&w, c, DG_OP_vertex2f, A_f(0), A_f(1)); bop(&w, c, DG_OP_end, 0, 0); }
     bflush(&w); w_call(&w, c, DG_ERROR, 0, 0, 0, 0); t1 = now();
     printf("batched immediate-mode triangles: %.0f k tris/s\n", D / (t1 - t0) / 1e3);
+    { /* cost of zero-initialised new storage: 1024x768 RGBA8 and 256x256 textures defined without data */
+        uint32_t tx = w_gen1(&w, c, DG_OP_gen_textures); w_op(&w, c, DG_OP_bind_texture, GL_TEXTURE_2D, tx, 0, 0);
+        static const int dims[][2] = { { 1024, 768 }, { 256, 256 } };
+        for (int k = 0; k < 2; ++k) {
+            const int R = 200; t0 = now();
+            for (int i = 0; i < R; ++i) { struct pk q; pk_init(&q); q.a[0] = GL_TEXTURE_2D; q.a[2] = GL_RGBA8; q.a[3] = dims[k][0]; q.a[4] = dims[k][1]; q.a[6] = GL_RGBA; q.a[7] = GL_UNSIGNED_BYTE; pk_send(&w, DG_OP_tex_image2D, c, 0, &q, NULL); }
+            w_call(&w, c, DG_ERROR, 0, 0, 0, 0); t1 = now();
+            printf("glTexImage2D(NULL) %dx%d: %.1f us each\n", dims[k][0], dims[k][1], (t1 - t0) / R * 1e6);
+        }
+    }
     w_send(&w, DG_DESTROY, c, 0, NULL, NULL, 0, NULL);
     readback(&w, 256, 256); readback(&w, 1024, 768); readback(&w, 2560, 1440);
     w_close(&w); return 0;
