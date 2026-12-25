@@ -21,16 +21,21 @@ import argparse, hashlib, io, os, subprocess, sys, tarfile
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 PREBUILT = os.path.join(ROOT, "third_party/vim/prebuilt/PassthroughOpenGL")
-KEY = os.path.join(ROOT, "guest/work/ssh/id_rsa")
+# key: $SSH_KEY, else guest/work/ssh/id_rsa here or in the checkout; without one ssh asks for the password (once)
+KEY = os.environ.get("SSH_KEY") or next((k for k in (os.path.abspath("guest/work/ssh/id_rsa"),
+                                                     os.path.join(ROOT, "guest/work/ssh/id_rsa")) if os.path.exists(k)), None)
+USER = os.environ.get("GUEST_USER", "kiloscale")
 FILES = ["GLEngine", "libVIMPassthroughOpenGL.dylib", "VMsvga2GA.plugin/Contents/Info.plist",
          "VMsvga2GA.plugin/Contents/MacOS/VMsvga2GA"]
 
 
 def ssh(port, cmd, stdin=None, check=True):
-    argv = ["ssh", "-i", KEY, "-p", str(port), "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+    argv = ["ssh", "-p", str(port), "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
             "-o", "HostKeyAlgorithms=+ssh-rsa", "-o", "PubkeyAcceptedAlgorithms=+ssh-rsa",
             "-o", "KexAlgorithms=+diffie-hellman-group1-sha1,diffie-hellman-group14-sha1",
-            "-o", "BatchMode=yes", "-o", "ConnectTimeout=20", "-o", "LogLevel=ERROR", "kiloscale@127.0.0.1", cmd]
+            "-o", "ControlMaster=auto", "-o", "ControlPath=/tmp/sb-ssh-%C", "-o", "ControlPersist=60",
+            "-o", "ConnectTimeout=20", "-o", "LogLevel=ERROR"]
+    argv += (["-i", KEY, "-o", "BatchMode=yes"] if KEY else []) + [USER + "@127.0.0.1", cmd]
     r = subprocess.run(argv, input=stdin, capture_output=True)
     out = (r.stdout + r.stderr).decode(errors="replace")
     if check and r.returncode:
@@ -92,9 +97,10 @@ sync; echo restored
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--os", choices=["sl", "lion"])
-    ap.add_argument("--port", type=int, default=int(os.environ.get("SSH_PORT", "2299")))
+    ap.add_argument("--port", type=int, default=int(os.environ.get("SSH_PORT", "0")))
     ap.add_argument("--uninstall", action="store_true")
     a = ap.parse_args()
+    a.port = a.port or (2223 if a.os == "lion" else 2222)
     ver = ssh(a.port, "sw_vers -productVersion").strip()
     osn = a.os or ("sl" if ver.startswith("10.6") else "lion" if ver.startswith("10.7") else None)
     if not osn or ver[:4] != {"sl": "10.6", "lion": "10.7"}[osn]:

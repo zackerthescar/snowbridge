@@ -52,6 +52,9 @@ CFLAGS=(-std=gnu11 -O2 -g -fno-omit-frame-pointer -fPIC -fno-strict-aliasing -Wa
         -Werror=implicit-function-declaration -Werror=int-conversion -Werror=incompatible-pointer-types)
 if [ "$SAN" = asan ]; then CFLAGS+=(-fsanitize=address,undefined -fno-sanitize-recover=undefined -O1); fi
 [ -f "$OUT/gen/sb-glproc.h" ] || : > "$OUT/gen/sb-glproc.h"
+# placeholders so the dependency scan (-MG) finds the files generated in step 3b
+[ -f "$OUT/gen/sb-writeops.h" ] || : > "$OUT/gen/sb-writeops.h"
+[ -f "$OUT/gen/sb-hookcheck.h" ] || : > "$OUT/gen/sb-hookcheck.h"
 
 # 3. GL entry-point glue, generated from exactly what the executor sources mention
 gcc -M -MG "${CFLAGS[@]}" "${DEFS[@]}" "${INCS[@]}" -include "$COMPAT/sb-preamble.h" "$GLSRC/passthrough-opengl-host.c" 2>/dev/null \
@@ -61,6 +64,28 @@ OGL=$(pkg-config --variable=libdir opengl 2>/dev/null || true)
 [ -n "$OGL" ] || OGL=$(pkg-config --libs-only-L opengl | sed 's/^-L//;s/ .*//')
 python3 "$ROOT/src/host/gen-glproc.py" --deps "$OUT/deps.txt" --glext "$GLPC/GL/glext.h" --glheader "$GLPC/GL/gl.h" \
   --libopengl "$OGL/libOpenGL.so" --apple-header "$COMPAT/include/OpenGL/sb-gl-apple.h" "$COMPAT/include/OpenGL/sb-gl-hooks.h" --out "$OUT/gen"
+
+# 3b. generated guards/tables from the wire opcode names and the hook list
+python3 - "$OUT/wire/direct-opcodes.h" "$OUT/gen" <<'PY'
+import re, sys
+from pathlib import Path
+ops, gen = Path(sys.argv[1]), Path(sys.argv[2])
+# (1) opcodes that may write pixels into the draw FBO (or a texture): used to mark IOSurface textures dirty even if some GL call was not hooked
+pat = re.compile(r'^(draw|multi_draw|clear|blit|copy_(pixels|tex|image)|call_list|eval_mesh|eval_point|bitmap|rect|end$|generate_mipmap|tex_(sub_)?image|compressed_tex|draw_pixels|accum|resolve|framebuffer_texture|transform_feedback|dispatch|multi_mode|apple_)')
+rows = {}
+for l in ops.read_text().splitlines():
+    m = re.match(r'#define DG_OP_(\w+) (\d+)u', l)
+    if m and pat.match(m.group(1)): rows[int(m.group(2))] = m.group(1)
+top = max(rows) + 1 if rows else 1
+out = ['/* generated: DG_OP_* that can render/copy into the bound draw framebuffer */', f'#define SB_WRITEOPS_N {top}',
+       'static const unsigned char sb_op_writes[SB_WRITEOPS_N] = {'] + [f' [{k}] = 1, /* {v} */' for k, v in sorted(rows.items())] + ['};']
+(gen / 'sb-writeops.h').write_text('\n'.join(out) + '\n')
+# (2) every hooked GL name must still be macro-mapped at the end of the executor translation unit
+hooks = re.findall(r'^#define (gl\w+) sb_hook_\w+', (gen / 'sb-glproc.h').read_text(), re.M)
+chk = ['/* generated: the executor TU must never lose a compat hook macro (see passthrough-opengl-mipmap-host.h) */']
+for n in hooks: chk += [f'#ifndef {n}', f'#error "hook macro {n} was undefined inside the executor: calls would bypass the compat layer"', '#endif']
+(gen / 'sb-hookcheck.h').write_text('\n'.join(chk) + '\n')
+PY
 
 # 4. compile: executor TU (hidden visibility, one exported entry) + compat objects (default visibility)
 cc "${CFLAGS[@]}" "${DEFS[@]}" "${INCS[@]}" -fvisibility=hidden -include "$COMPAT/sb-preamble.h" -c "$GLSRC/passthrough-opengl-host.c" -o "$OUT/obj/executor.o"

@@ -23,10 +23,10 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
-IMG=$ROOT/guest/images
+IMG=${SNOWBRIDGE_STATE:-$ROOT/guest/images}   # disks, NVRAM, ESPs, sockets, serial log
 OSNAME=${OSNAME:?}
 : "${OVMF_FD:?run inside nix develop}"
-MEM=${MEM:-4G}; SMP=${SMP:-$([ "$OSNAME" = lion ] && echo 1 || echo 2)}  # SL 10.6.3 panics with 4, Lion hung the installer with 2
+MEM=${MEM:-4G}; SMP=${SMP:-$([ "${INSTALL:-0}" = 1 ] && [ "$OSNAME" = lion ] && echo 1 || echo 2)}  # SL 10.6.3 panics with 4; the Lion installer hangs with 2
 DISK=${DISK:-$IMG/$OSNAME.qcow2}
 VARS=$IMG/OVMF_VARS-$OSNAME.fd
 QMP=${QMP:-$IMG/$OSNAME.qmp}
@@ -45,7 +45,10 @@ else
     ESP=$IMG/opencore-$OSNAME.img
     VIMARG=
 fi
-[ -f "$ESP" ] && [ "${REBUILD_ESP:-1}" = 0 ] || python3 "$HERE/build-esp.py" --os "$OSNAME" ${VIMARG:+$VIMARG}${GPU_PRESENT:+ --gpu-presentation} ${BOOT_ARGS:+--boot-args "$BOOT_ARGS"} --timeout "${PICKER_TIMEOUT:-$([ "${INSTALL:-0}" = 1 ] && echo 0 || echo 3)}" $([ "${ARCH:-x86_64}" = i386 ] && echo --arch32)
+# only the default configuration may use the default image path (other tools copy it)
+if [ -n "${GPU_PRESENT:-}${BOOT_ARGS:-}${PICKER_TIMEOUT:-}" ] || [ "${ARCH:-x86_64}" != x86_64 ] || [ "${INSTALL:-0}" = 1 ] \
+   || [ "${PANEL_W:-1280}x${PANEL_H:-800}" != 1280x800 ]; then ESP=${ESP%.img}-custom.img; fi
+python3 "$HERE/build-esp.py" --os "$OSNAME" -o "$ESP" $([ "${REBUILD_ESP:-1}" = 0 ] && echo --check) ${VIMARG:+$VIMARG}${GPU_PRESENT:+ --gpu-presentation} ${BOOT_ARGS:+--boot-args "$BOOT_ARGS"} --timeout "${PICKER_TIMEOUT:-$([ "${INSTALL:-0}" = 1 ] && echo 0 || echo 3)}" $([ "${ARCH:-x86_64}" = i386 ] && echo --arch32)
 [ -f "$DISK" ] || qemu-img create -f qcow2 "$DISK" 60G
 [ -f "$VARS" ] || cp "$OVMF_FD/OVMF_VARS.fd" "$VARS" && chmod u+w "$VARS"
 

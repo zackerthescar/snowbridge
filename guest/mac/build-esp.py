@@ -27,7 +27,7 @@ OC_VERSION = "1.0.8"
 OC_URL = ("https://github.com/acidanthera/OpenCorePkg/releases/download/%s/"
           "OpenCore-%s-RELEASE.zip" % (OC_VERSION, OC_VERSION))
 OC_SHA256 = "2011e8b7216ecb2645d97ea710df965947edd406846e92050b9bc4190be6d27b"
-CACHE = os.path.join(ROOT, ".build", "guest-mac")
+CACHE = os.environ.get("SNOWBRIDGE_CACHE") or os.path.join(ROOT, ".build", "guest-mac")
 # Apple's HfsPlus.efi (OcBinaryData; the Legacy build avoids RDRAND, absent on Penryn) handles HFS+ compression (Lion BaseSystem kernelcache);
 # OpenHfsPlus.efi does not.
 OCBD_SHA = "c97da35bc2e0f3905c70a99c9e0ff22435cbf0a7"
@@ -39,7 +39,7 @@ ESP_MB = 128
 
 def fetch():
     os.makedirs(CACHE, exist_ok=True)
-    zp = os.path.join(CACHE, "OpenCore-%s-RELEASE.zip" % OC_VERSION)
+    zp = os.environ.get("SNOWBRIDGE_OPENCORE_ZIP") or os.path.join(CACHE, "OpenCore-%s-RELEASE.zip" % OC_VERSION)
     if not os.path.exists(zp):
         print("fetching", OC_URL)
         urllib.request.urlretrieve(OC_URL, zp)
@@ -50,7 +50,7 @@ def fetch():
 
 
 def fetch_hfsplus():
-    p = os.path.join(CACHE, "HfsPlusLegacy-%s.efi" % OCBD_SHA[:8])
+    p = os.environ.get("SNOWBRIDGE_HFSPLUS") or os.path.join(CACHE, "HfsPlusLegacy-%s.efi" % OCBD_SHA[:8])
     if not os.path.exists(p):
         print("fetching", HFS_URL)
         urllib.request.urlretrieve(HFS_URL, p)
@@ -82,6 +82,8 @@ def main():
     ap.add_argument("--hfs", choices=["apple", "open"], default=None,
                     help="HFS+ driver (default: apple for lion, open for sl)")
     ap.add_argument("-o", "--output")
+    ap.add_argument("--check", action="store_true",
+                    help="do not write: exit 3 if the existing image does not match this configuration")
     a = ap.parse_args()
 
     zp = fetch()
@@ -95,7 +97,9 @@ def main():
     if a.vim:
         oc_config.add_vim(cfg, a.os)
 
-    stage = os.path.join(CACHE, "esp-%s" % a.os)
+    suffix = a.os + ("-r600" if a.r600 else "") + ("-vim" if a.vim else "")
+    out = a.output or os.path.join(ROOT, "guest", "images", "opencore-%s.img" % suffix)
+    stage = os.path.join(CACHE, "esp-%s-%d" % (os.path.basename(out), os.getpid()))
     shutil.rmtree(stage, ignore_errors=True)
     oc = os.path.join(stage, "EFI", "OC")
     for d in ("Drivers", "Kexts", "ACPI", "Tools", "Resources"):
@@ -132,18 +136,35 @@ def main():
                              "RealPath": False, "TextMode": False}]
     oc_config.dump(cfg, os.path.join(oc, "config.plist"))
 
-    suffix = a.os + ("-r600" if a.r600 else "") + ("-vim" if a.vim else "")
-    out = a.output or os.path.join(ROOT, "guest", "images", "opencore-%s.img" % suffix)
+    # stamp = hash of everything that goes into the ESP, so a stale or experimental image is never reused silently
+    h = hashlib.sha256()
+    for d, dirs, files in os.walk(stage):
+        dirs.sort()
+        for n in sorted(files):
+            p = os.path.join(d, n)
+            h.update(os.path.relpath(p, stage).encode() + b"\0" + open(p, "rb").read())
+    digest, stamp = h.hexdigest(), out + ".hash"
+    current = os.path.exists(out) and os.path.exists(stamp) and open(stamp).read() == digest
+    if current or a.check:
+        shutil.rmtree(stage)
+        if not current:
+            sys.stderr.write("stale ESP %s: rebuild it (unset REBUILD_ESP)\n" % out)
+            sys.exit(3)
+        print("up to date", out)
+        return
     os.makedirs(os.path.dirname(out), exist_ok=True)
-    fat = os.path.join(CACHE, "esp-%s.fat" % a.os)
-    if os.path.exists(fat):
-        os.remove(fat)
+    fat = stage + ".fat"
     with open(fat, "wb") as f:
         f.truncate(ESP_MB << 20)
     run("mkfs.vfat", "-F", "32", "-n", "OPENCORE", fat, stdout=subprocess.DEVNULL)
     run("mcopy", "-i", fat, "-s", os.path.join(stage, "EFI"), "::")
-    gptimg.build_gpt(out, [(gptimg.TYPE_ESP, "EFI", fat, None)])
+    tmp = "%s.%d.tmp" % (out, os.getpid())
+    gptimg.build_gpt(tmp, [(gptimg.TYPE_ESP, "EFI", fat, None)])
+    os.replace(tmp, out)           # running VMs / readers keep the old inode
+    with open(stamp, "w") as f:
+        f.write(digest)
     os.remove(fat)
+    shutil.rmtree(stage)
     print("wrote", out)
 
 

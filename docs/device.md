@@ -97,3 +97,18 @@ and **no 10.6.8 update was needed**. Verified live: CGL context creation and ren
 - SL sshd race: wait ~100 s after boot; `/Library/LaunchDaemons/com.kiloscale.sshfix.plist` in my sl overlay does two
   unload/load passes (+25 s / +40 s).
 - Phase 2 (zero-copy VRAM/RAM import, Mach export) not implemented; those caps are not advertised.
+
+## Packaging and SMP (2026-12-25, later)
+- Idle CPU: fixed by the lead (`Kernel.Emulate.DummyPowerManagement`, default in `oc_config.py`); supersedes the idle-CPU
+  notes above.
+- ESP images are hash-stamped (`<img>.hash`) and written atomically; `run.sh` rebuilds whenever the content differs
+  (`REBUILD_ESP=0` refuses a stale one). Non-default options (GPU_PRESENT, BOOT_ARGS, RES, ARCH, INSTALL, PICKER_TIMEOUT)
+  go to `opencore-<os>-vim-custom.img`, so the default path never holds an experiment.
+- Lion SMP=2 (now default except for INSTALL=1): `tests/device/smp-test.py lion 2 3` -> 3/3 boots, `hw.ncpu=2`, no panic
+  reports, idle host CPU 3-4%, 201% with two busy loops, glprobe OK on the RTX 4090.
+- `nix run .#sl` / `.#lion` / `.#install-payload`: flake packages QEMU (nixpkgs qemu + `integrate-qemu.sh`, x86_64 only),
+  the executor `.so`, pinned OpenCore/HfsPlus downloads and the guest scripts/payload (`guest/mac/launch.sh`). State dirs
+  are writable and separate from the store (`SNOWBRIDGE_STATE`, `SNOWBRIDGE_CACHE`). Window: `gtk,zoom-to-fit=off`
+  (with zoom-to-fit, QEMU's default for devices taking size hints, the guest was shown at half size in a 640 px window).
+- `tests/device/window-test.py`: runs the packaged launcher on a private Xvfb in a clean environment with a fresh state
+  directory, types and clicks through X, verifies in the guest, shuts the guest down (QEMU exits).

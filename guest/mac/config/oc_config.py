@@ -176,7 +176,12 @@ def install_vim_kexts(dest, os_name, gpu_presentation=False):
     """Copy the prebuilt kexts into <esp>/EFI/OC/Kexts, applying VIM's personality edits."""
     src = _vim_kexts(os_name)
     for name in VIM_NAMES:
-        shutil.copytree(os.path.join(src, name + ".kext"), os.path.join(dest, name + ".kext"))
+        # contents only: the sources may be read-only (nix store) and copytree would copy those modes
+        for d, _, files in os.walk(os.path.join(src, name + ".kext")):
+            t = os.path.join(dest, os.path.relpath(d, src))
+            os.makedirs(t, exist_ok=True)
+            for f in files:
+                shutil.copyfile(os.path.join(d, f), os.path.join(t, f))
     p = os.path.join(dest, "VMsvga2.kext", "Contents", "Info.plist")
     info = plistlib.load(open(p, "rb"))
     info["IOKitPersonalities"]["VMsvga2"]["IOHardwareModel"] = VIM_MODEL

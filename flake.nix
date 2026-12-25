@@ -14,7 +14,75 @@
       hostDeps = with pkgs; [ libglvnd libGL libGLU mesa libgbm ocl-icd opencl-headers libplist ];
 
       devPython = pkgs.python3.withPackages (ps: with ps; [ pillow pytest ]);
+
+      src = paths: lib.fileset.toSource { root = ./.; fileset = lib.fileset.unions paths; };
+
+      # QEMU with the SnowBridge vmware-svga (src/device) in place of the stock one
+      qemu = (pkgs.qemu.override { hostCpuTargets = [ "x86_64-softmmu" ]; }).overrideAttrs (old: {
+        pname = "qemu-snowbridge";
+        postPatch = (old.postPatch or "") + ''
+          bash ${./scripts/integrate-qemu.sh} . ${./src} copy
+        '';
+        doCheck = false;
+      });
+
+      # the in-process GL/CL executor the device dlopens
+      executor = pkgs.stdenv.mkDerivation {
+        pname = "snowbridge-host";
+        version = self.shortRev or self.dirtyShortRev or "dev";
+        src = src [ ./scripts/build-host.sh ./src/host ./third_party/vim ];
+        nativeBuildInputs = with pkgs; [ pkg-config python3 ];
+        buildInputs = hostDeps;
+        dontConfigure = true;
+        buildPhase = "IN_NIX_SHELL=1 bash scripts/build-host.sh";
+        installPhase = "install -Dm755 .build/host/libsnowbridge-host.so $out/lib/libsnowbridge-host.so";
+      };
+
+      # what a boot needs at run time: scripts, OpenCore inputs and the guest payload
+      guestSrc = src [ ./guest/mac ./guest/common ./third_party/vim/prebuilt ];
+      openCore = pkgs.fetchurl {
+        url = "https://github.com/acidanthera/OpenCorePkg/releases/download/1.0.8/OpenCore-1.0.8-RELEASE.zip";
+        sha256 = "2011e8b7216ecb2645d97ea710df965947edd406846e92050b9bc4190be6d27b";
+      };
+      hfsPlus = pkgs.fetchurl {
+        url = "https://raw.githubusercontent.com/acidanthera/OcBinaryData/c97da35bc2e0f3905c70a99c9e0ff22435cbf0a7/Drivers/HfsPlusLegacy.efi";
+        sha256 = "a7185433aacf677268ccfd339b8adc27fa07f19149500a78d08bf79670c82c37";
+      };
+      launcher = os: pkgs.writeShellApplication {
+        name = "snowbridge-${os}";
+        runtimeInputs = [ qemu pkgs.python3 pkgs.dosfstools pkgs.mtools pkgs.coreutils ];
+        text = ''
+          export SNOWBRIDGE_SRC=${guestSrc}
+          export QEMU=''${QEMU:-${qemu}/bin/qemu-system-x86_64}
+          export GL_LIB=''${GL_LIB-${executor}/lib/libsnowbridge-host.so}
+          export OVMF_FD=${pkgs.OVMF.fd}/FV
+          export SNOWBRIDGE_OPENCORE_ZIP=${openCore}
+          export SNOWBRIDGE_HFSPLUS=${hfsPlus}
+          export GDK_BACKEND=''${GDK_BACKEND:-wayland,x11}
+          exec bash ${guestSrc}/guest/mac/launch.sh ${os}
+        '';
+      };
+      installPayload = pkgs.writeShellApplication {
+        name = "snowbridge-install-payload";
+        runtimeInputs = [ pkgs.python3 pkgs.openssh ];
+        text = ''exec python3 ${guestSrc}/guest/mac/install-payload.py "$@"'';
+      };
+      app = drv: { type = "app"; program = lib.getExe drv; };
     in {
+      packages.${system} = {
+        inherit qemu executor;
+        sl = launcher "sl";
+        lion = launcher "lion";
+        install-payload = installPayload;
+        default = launcher "sl";
+      };
+      apps.${system} = {
+        sl = app (launcher "sl");
+        lion = app (launcher "lion");
+        install-payload = app installPayload;
+        default = app (launcher "sl");
+      };
+
       devShells.${system}.default = pkgs.mkShell {
         inputsFrom = [ pkgs.qemu ];
         packages = with pkgs; hostDeps ++ [
