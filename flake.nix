@@ -18,7 +18,12 @@
       src = paths: lib.fileset.toSource { root = ./.; fileset = lib.fileset.unions paths; };
 
       # QEMU with the SnowBridge vmware-svga (src/device) in place of the stock one
-      qemu = (pkgs.qemu.override { hostCpuTargets = [ "x86_64-softmmu" ]; }).overrideAttrs (old: {
+      qemu = (pkgs.qemu.override {
+        hostCpuTargets = [ "x86_64-softmmu" ];
+        # NixOS with services.pipewire.jack puts its own libjack in LD_LIBRARY_PATH; it replaces the one QEMU was
+        # linked with and QEMU dies at startup (undefined symbol pw_thread_loop_set_thread_utils).
+        jackSupport = false;
+      }).overrideAttrs (old: {
         pname = "qemu-snowbridge";
         postPatch = (old.postPatch or "") + ''
           bash ${./scripts/integrate-qemu.sh} . ${./src} copy
