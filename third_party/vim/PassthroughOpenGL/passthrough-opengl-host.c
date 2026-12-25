@@ -3118,7 +3118,22 @@ static void SBDumpDraw(const struct DGMessage *m,const char *when)
     fprintf(stderr,"DUMP #%u %s op=%u ctx=%u fbo=%d tex=%d vp=%d,%d,%d,%d nz=%.1f%% mean=%.1f,%.1f,%.1f,%.1f cmask=%d%d%d%d scissor=%d(%d,%d,%d,%d) blend=%d prog=%d fp=%d tex:%s\n",++serial,when,m->op,m->context,draw,att,
         vp[0],vp[1],vp[2],vp[3],100.0*nz/n,sum[0]/n,sum[1]/n,sum[2]/n,sum[3]/n,cm[0],cm[1],cm[2],cm[3],sc,sbox[0],sbox[1],sbox[2],sbox[3],bl,prog,fp,texinfo);
 }
+#ifdef __linux__
+#include "sb-writeops.h"
+void sb_iosurface_note_draw_after(void);
+static int SBOpMayWrite(uint32_t op){return op<SB_WRITEOPS_N?sb_op_writes[op]:(op==DG_DRAW||op==DG_DRAW_INSTANCED_ARRAYS);}
+static int DGInterpretObserved(struct DGInterpreter *,int,struct DGMessage *);
 static int DGInterpret(struct DGInterpreter *s,int fd,struct DGMessage *m)
+{
+    /* Safety net on top of the per-call hooks: ANY write-capable command marks the IOSurface textures attached to the bound draw
+     * FBO of the context that executed it as GPU-dirty (display lists, instanced/base-vertex draws, clear-buffer, imaging,
+     * VIM-internal copies ...). */
+    uint32_t op=m->op;int r=DGInterpretObserved(s,fd,m);
+    if(SBOpMayWrite(op))sb_iosurface_note_draw_after();
+    return r;
+}
+#endif
+static int DGInterpretObserved(struct DGInterpreter *s,int fd,struct DGMessage *m)
 {
 #ifdef __linux__
     if(getenv("SNOWBRIDGE_GL_DUMP")&&(m->op==DG_OP_end||m->op==DG_OP_clear||m->op==DG_DRAW||m->op==DG_OP_draw_arrays||m->op==DG_OP_draw_elements)){
@@ -3387,4 +3402,8 @@ const struct VIMGLInprocessAPI *VIMPassthroughOpenGLInprocessGetAPI(uint32_t ver
     pthread_once(&dg_inprocess_config_once,DGInprocessConfigure);
     return dg_inprocess_config_error?NULL:dg_inprocess_inline?&inline_api:&api;
 }
+#endif
+
+#ifdef __linux__
+#include "sb-hookcheck.h"
 #endif

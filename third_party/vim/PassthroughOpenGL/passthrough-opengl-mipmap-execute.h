@@ -30,7 +30,33 @@ static __thread GLIContext dg_mipmap_renderer;
 /* Lexical to the mipmap helper; all are undefined at its end. The API-name
  * fallback deliberately remains the ordinary libGL call (macro recursion
  * suppression), used by standalone controls without a captured executor. */
+#ifdef __linux__
+/* SnowBridge: the "ordinary libGL call" fallback must still reach the compat hooks (IOSurface coherence, ROW_BYTES, ycbcr),
+ * which the macro recursion suppression would otherwise bypass.  SB_MIPMAP_FALLBACK(api) = sb_hook_<api> for hooked calls. */
+#include <OpenGL/sb-gl-hooks.h>
+#define SB_MIPMAP_FB_glBindTexture sb_hook_glBindTexture
+#define SB_MIPMAP_FB_glTexParameteri sb_hook_glTexParameteri
+#define SB_MIPMAP_FB_glTexImage1D sb_hook_glTexImage1D
+#define SB_MIPMAP_FB_glTexImage2D sb_hook_glTexImage2D
+#define SB_MIPMAP_FB_glTexImage3D sb_hook_glTexImage3D
+#define SB_MIPMAP_FB_glTexSubImage1D sb_hook_glTexSubImage1D
+#define SB_MIPMAP_FB_glTexSubImage2D sb_hook_glTexSubImage2D
+#define SB_MIPMAP_FB_glTexSubImage3D sb_hook_glTexSubImage3D
+#define SB_MIPMAP_FB_glCopyTexSubImage2D sb_hook_glCopyTexSubImage2D
+#define SB_MIPMAP_FB_glCopyTexSubImage1D glCopyTexSubImage1D
+#define SB_MIPMAP_FB_glCopyTexSubImage3D glCopyTexSubImage3D
+#define SB_MIPMAP_FB_glEnable glEnable
+#define SB_MIPMAP_FB_glDisable glDisable
+#define SB_MIPMAP_FB_glPixelTransferf glPixelTransferf
+#define SB_MIPMAP_FB_glPixelTransferi glPixelTransferi
+#define SB_MIPMAP_FB_glMatrixMode glMatrixMode
+#define SB_MIPMAP_FB_glLoadIdentity glLoadIdentity
+#define SB_MIPMAP_FB_glLoadMatrixf glLoadMatrixf
+#define SB_MIPMAP_FB_glReadBuffer glReadBuffer
+#define DG_MIPMAP_CALL(field,api,...) (dg_mipmap_execution ? dg_mipmap_execution->field(dg_mipmap_renderer,__VA_ARGS__) : SB_MIPMAP_FB_##api(__VA_ARGS__))
+#else
 #define DG_MIPMAP_CALL(field,api,...) (dg_mipmap_execution ? dg_mipmap_execution->field(dg_mipmap_renderer,__VA_ARGS__) : api(__VA_ARGS__))
+#endif
 #define glBindTexture(...) DG_MIPMAP_CALL(bind_texture,glBindTexture,__VA_ARGS__)
 #define glTexParameteri(...) DG_MIPMAP_CALL(tex_parameteri,glTexParameteri,__VA_ARGS__)
 #define glTexImage1D(...) DG_MIPMAP_CALL(tex_image1D,glTexImage1D,__VA_ARGS__)

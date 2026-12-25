@@ -181,8 +181,10 @@ const GLubyte *sb_hook_glGetString(GLenum name)
 
 /* ---- Begin/End tracking: NVIDIA's EGL corrupts (and later crashes in eglDestroyContext) when a context is
  * unbound inside glBegin/glEnd, which macOS tolerates.  Track the bracket so CGLSetCurrentContext can refuse. */
+void sb_iosurface_note_draw(void);
 void sb_hook_glBegin(GLenum mode)
-{ glBegin(mode); CGLContextObj c = CGLGetCurrentContext(); if (c) SB_CTX(c)->in_begin = 1; }
+{ sb_iosurface_note_draw(); glBegin(mode); CGLContextObj c = CGLGetCurrentContext(); if (c) SB_CTX(c)->in_begin = 1; }
+void sb_iosurface_note_draw(void);
 void sb_hook_glEnd(void)
 { glEnd(); CGLContextObj c = CGLGetCurrentContext(); if (c) SB_CTX(c)->in_begin = 0; }
 

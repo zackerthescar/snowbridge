@@ -147,3 +147,21 @@ registered framebuffer (bounds-checked; refused otherwise), and calls `dirty(opa
   to Legacy contexts).
 * `CGLQueryRendererInfo` from the guest failed (kCGLBadRendererInfo) while `DG_RENDERER_MEMORY` failed; fixed with the VRAM query above.
 * `SNOWBRIDGE_GL_LOG=path` redirects the executor's stderr (QEMU stderr is easily lost in launchers).
+
+## IOSurface coherence model (cgl_iosurface.c) - current rules
+* A *binding* = (share group, texture name) <-> IOSurface. `s->base` (host memory) is the surface's CPU view; the texture is the GPU view.
+* Writers: a texture becomes the surface's GPU writer (and `dirty`) when a draw/clear/copy/blit/TexSubImage renders into it
+  (per-call hooks: glBegin, glClear, glDrawArrays/Elements/RangeElements, glCopyPixels, glRectf/i, glBlitFramebufferEXT, glTexSubImage*,
+  glCopyTexSubImage*), and - safety net - after ANY dispatched opcode listed in the generated `sb-writeops.h` (display lists, instanced
+  draws, clear-buffer, imaging, VIM-internal copies...) for the textures attached to the bound draw FBO. **Attach is not a write.**
+* IOSurfaceLock pulls the writer (glGetTexImage) into memory, after waiting for other contexts' flushed work (fence handoff at every
+  context switch of a share group). A writer that is older than a newer CPU write is refreshed from memory instead of pulled.
+* A reader that re-binds a texture first pulls the dirty writer of its surface, then refreshes itself if memory is newer.
+* Detaching a writer (delete / new storage) pulls it first; re-importing the identical surface into the same texture keeps the storage.
+* All binding-list walks/unlinks are serialised by one recursive mutex (`g_bl`).
+* Hook-bypass guard: `passthrough-opengl-mipmap-host.h` used to `#undef` the compat hook macros for the rest of the executor TU;
+  fixed, and build-host.sh now generates `sb-hookcheck.h` (an `#error` if any hooked name is no longer macro-mapped at the end of the TU).
+## Debug knobs added while hunting the Core Image bug
+SNOWBRIDGE_GL_OPLOG (every op + reply), SNOWBRIDGE_GL_DUMP=<trigger file> (per-draw framebuffer/texture non-zero% dump while the file
+exists), SNOWBRIDGE_GL_UPLOADLOG, SNOWBRIDGE_GL_KHR_DEBUG, SNOWBRIDGE_GL_REBIND, SNOWBRIDGE_ARB_PLAIN, SNOWBRIDGE_ATTACH_WRITER (old model),
+SNOWBRIDGE_GL_CAPTURE=<prefix> (+ tests/host-gl/replay.c, partial), SNOWBRIDGE_PRESENT_TIMEOUT_MS.

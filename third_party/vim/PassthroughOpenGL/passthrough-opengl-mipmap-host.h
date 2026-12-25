@@ -410,4 +410,17 @@ static GLenum DGGenerateSrgbMipmapExecute(GLenum target,int legacy,int inside_be
 #undef glLoadMatrixf
 #undef glReadBuffer
 #undef DG_MIPMAP_CALL
+#ifdef __linux__
+/* SnowBridge: the #undefs above also removed the compat layer's hook macros (sb-glproc.h): restore them, otherwise every later
+ * call in the translation unit (surface upload/bind, IOSurface coherence, ROW_BYTES, ycbcr, ...) bypasses the hooks. */
+#define glBindTexture sb_hook_glBindTexture
+#define glTexParameteri sb_hook_glTexParameteri
+#define glTexImage1D sb_hook_glTexImage1D
+#define glTexImage2D sb_hook_glTexImage2D
+#define glTexImage3D sb_hook_glTexImage3D
+#define glTexSubImage1D sb_hook_glTexSubImage1D
+#define glTexSubImage2D sb_hook_glTexSubImage2D
+#define glTexSubImage3D sb_hook_glTexSubImage3D
+#define glCopyTexSubImage2D sb_hook_glCopyTexSubImage2D
+#endif
 #endif

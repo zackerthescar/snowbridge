@@ -41,6 +41,15 @@ void sb_hook_glGetTexParameterfv(GLenum target, GLenum pname, GLfloat *params); 
 void sb_emul_glTextureRangeAPPLE(GLenum target, GLsizei length, const void *pointer); /* SB_EMULATE glTextureRangeAPPLE sb_emul_glTextureRangeAPPLE : GL_VERSION_1_1 */
 void sb_emul_glGetTexParameterPointervAPPLE(GLenum target, GLenum pname, void **params); /* SB_EMULATE glGetTexParameterPointervAPPLE sb_emul_glGetTexParameterPointervAPPLE : GL_VERSION_1_1 */
 void sb_hook_glHint(GLenum target, GLenum mode); /* SB_EMULATE glHint sb_hook_glHint : GL_VERSION_1_1 */
+/* draw/clear/copy hooks: mark IOSurface-bound textures attached to the bound draw FBO as GPU-dirty (cgl_iosurface.c) */
+void sb_hook_glClear(GLbitfield mask); /* SB_EMULATE glClear sb_hook_glClear : GL_VERSION_1_1 */
+void sb_hook_glDrawArrays(GLenum mode, GLint first, GLsizei count); /* SB_EMULATE glDrawArrays sb_hook_glDrawArrays : GL_VERSION_1_1 */
+void sb_hook_glDrawElements(GLenum mode, GLsizei count, GLenum type, const void *indices); /* SB_EMULATE glDrawElements sb_hook_glDrawElements : GL_VERSION_1_1 */
+void sb_hook_glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void *indices); /* SB_EMULATE glDrawRangeElements sb_hook_glDrawRangeElements : GL_VERSION_1_2 */
+void sb_hook_glCopyPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum type); /* SB_EMULATE glCopyPixels sb_hook_glCopyPixels : GL_VERSION_1_1 */
+void sb_hook_glRectf(GLfloat x1, GLfloat y1, GLfloat x2, GLfloat y2); /* SB_EMULATE glRectf sb_hook_glRectf : GL_VERSION_1_1 */
+void sb_hook_glRecti(GLint x1, GLint y1, GLint x2, GLint y2); /* SB_EMULATE glRecti sb_hook_glRecti : GL_VERSION_1_1 */
+void sb_hook_glBlitFramebufferEXT(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GLint dy0, GLint dx1, GLint dy1, GLbitfield mask, GLenum filter); /* SB_EMULATE glBlitFramebufferEXT sb_hook_glBlitFramebufferEXT : GL_EXT_framebuffer_blit, GL_VERSION_3_0 */
 #ifdef __cplusplus
 }
 #endif
