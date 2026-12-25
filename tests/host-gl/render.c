@@ -134,6 +134,50 @@ static void t_renderbuffer_zero_init(struct W *w, uint32_t c)
     w_op(w, c, DG_OP_viewport, 0, 0, WID, HEI);
     expect_no_error(w, c, "renderbuffer zero init");
 }
+/* Stream A paints, closes; stream B creates every kind of drawable/surface and reads BEFORE drawing: must be all zero. */
+static int img_is_zero(const uint8_t *p, size_t n) { for (size_t i = 0; i < n; ++i) if (p[i]) return 0; return 1; }
+static void t_no_stale_frames(const char *lib)
+{
+    for (int round = 0; round < 3; ++round) {
+        struct W a; if (w_open(&a, lib) || w_hello(&a)) { CHECK(0); return; }
+        uint32_t ca = w_create(&a, 0, 24, 8, 1, 0); CHECK(ca != 0); if (!ca || w_resize(&a, ca, WID, HEI)) { w_close(&a); return; }
+        setup2d(&a, ca); clear(&a, ca, 0.65f, 0.65f, 0.65f);
+        w_op(&a, ca, DG_OP_color4f, A_f(.6f), A_f(.6f), A_f(.6f), A_f(1)); quad(&a, ca, 4, 4);
+        uint32_t la = (uint32_t)w_call(&a, ca, DG_SURFACE_ACQUIRE, 900 + round, 1, WID, HEI).result;       /* retained surface, painted */
+        if (la) w_call(&a, ca, DG_SURFACE_PUBLISH, la, 0, 0, 1);
+        { uint8_t *t = malloc((size_t)WID * HEI * 4); w_read_drawable(&a, ca, WID, HEI, t); free(t); }
+        w_send(&a, DG_DESTROY, ca, 0, NULL, NULL, 0, NULL); w_close(&a);
+        /* stream B: several drawable kinds, nothing drawn */
+        struct W b; if (w_open(&b, lib) || w_hello(&b)) { CHECK(0); return; }
+        static const struct { uint32_t depth, stencil, dbl; } kinds[] = { { 0, 0, 0 }, { 24, 8, 0 }, { 24, 8, 1 }, { 16, 0, 1 } };
+        for (unsigned k = 0; k < 4; ++k) {
+            uint32_t cb = w_create(&b, 0, kinds[k].depth, kinds[k].stencil, kinds[k].dbl, 0); CHECK(cb != 0);
+            if (!cb || w_resize(&b, cb, WID, HEI)) continue;
+            uint8_t *img2 = malloc((size_t)WID * HEI * 4); CHECK(w_read_drawable(&b, cb, WID, HEI, img2) == 0);
+            ++g_checks; if (!img_is_zero(img2, (size_t)WID * HEI * 4)) { ++g_fail; fprintf(stderr, "FAIL stale pixels in new drawable (round %d kind %u)\n", round, k); }
+            free(img2); w_send(&b, DG_DESTROY, cb, 0, NULL, NULL, 0, NULL);
+        }
+        uint32_t cs = w_create(&b, 0, 24, 8, 0, 0); CHECK(cs != 0);
+        if (cs && !w_resize(&b, cs, WID, HEI)) {                                      /* a fresh retained surface with the same key as A's */
+            struct DGReply r = w_call(&b, cs, DG_SURFACE_ACQUIRE, 900 + round, 1, WID, HEI); uint32_t lb = (uint32_t)r.result;
+            if (lb) {
+                uint32_t tex = w_gen1(&b, cs, DG_OP_gen_textures);
+                w_op(&b, cs, DG_OP_bind_texture, GL_TEXTURE_RECTANGLE, tex, 0, 0);
+                w_call(&b, cs, DG_SURFACE_BIND, lb, GL_RGBA8, 0, 0);
+                setup2d(&b, cs); clear(&b, cs, 1, 0, 1);
+                w_op(&b, cs, DG_OP_tex_parameteri, GL_TEXTURE_RECTANGLE, GL_TEXTURE_MIN_FILTER, GL_NEAREST, 0);
+                w_op(&b, cs, DG_OP_tex_parameteri, GL_TEXTURE_RECTANGLE, GL_TEXTURE_MAG_FILTER, GL_NEAREST, 0);
+                w_op(&b, cs, DG_OP_enable, GL_TEXTURE_RECTANGLE, 0, 0, 0); w_op(&b, cs, DG_OP_tex_envi, GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE, 0);
+                w_op(&b, cs, DG_OP_color4f, A_f(1), A_f(1), A_f(1), A_f(1)); quad(&b, cs, WID, HEI);
+                uint8_t *s2 = malloc((size_t)WID * HEI * 4); CHECK(w_read_drawable(&b, cs, WID, HEI, s2) == 0);
+                int stale = 0; for (size_t i = 0; i < (size_t)WID * HEI; ++i) { const uint8_t *p = s2 + 4 * i; if (!(p[0] == 0 && p[1] == 0 && p[2] == 0)) { stale = 1; break; } }
+                ++g_checks; if (stale) { ++g_fail; fprintf(stderr, "FAIL stale pixels in a new retained surface (round %d)\n", round); }
+                free(s2);
+            }
+        }
+        w_close(&b);
+    }
+}
 static void t_rectangle_bgra(struct W *w, uint32_t c)
 {
     setup2d(w, c); clear(w, c, 0, 0, 0);
@@ -685,6 +729,7 @@ int main(int argc, char **argv)
     t_native_renderers(&w, c);
     t_texture_zero_init(&w, c);
     t_renderbuffer_zero_init(&w, c);
+    t_no_stale_frames(lib);
     t_present_mirror(&w, c, lib);
     t_read_rect(&w, c);
     t_renderer_memory(&w, c);

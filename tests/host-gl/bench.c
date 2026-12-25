@@ -62,6 +62,18 @@ int main(int argc, char **argv)
         { struct DGMessage m = { 0 }; (void)m; } bop(&w, c, DG_OP_vertex2f, A_f(1), A_f(-1)); bop(&w, c, DG_OP_vertex2f, A_f(0), A_f(1)); bop(&w, c, DG_OP_end, 0, 0); }
     bflush(&w); w_call(&w, c, DG_ERROR, 0, 0, 0, 0); t1 = now();
     printf("batched immediate-mode triangles: %.0f k tris/s\n", D / (t1 - t0) / 1e3);
+    { /* texture-state traffic as a game produces it: bind / parameter / sub-image upload */
+        uint32_t tx[8]; for (int i = 0; i < 8; ++i) { tx[i] = w_gen1(&w, c, DG_OP_gen_textures); w_op(&w, c, DG_OP_bind_texture, GL_TEXTURE_2D, tx[i], 0, 0);
+            struct pk q; pk_init(&q); q.a[0] = GL_TEXTURE_2D; q.a[2] = GL_RGBA8; q.a[3] = 64; q.a[4] = 64; q.a[6] = GL_RGBA; q.a[7] = GL_UNSIGNED_BYTE; pk_send(&w, DG_OP_tex_image2D, c, 0, &q, NULL); }
+        const int T = 300000; t0 = now();
+        for (int i = 0; i < T; ++i) w_op(&w, c, DG_OP_bind_texture, GL_TEXTURE_2D, tx[i & 7], 0, 0);
+        w_call(&w, c, DG_ERROR, 0, 0, 0, 0); t1 = now(); printf("bind_texture: %.2f M/s\n", T / (t1 - t0) / 1e6);
+        t0 = now(); for (int i = 0; i < T; ++i) w_op(&w, c, DG_OP_tex_parameteri, GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, (i & 1) ? GL_NEAREST : GL_LINEAR, 0);
+        w_call(&w, c, DG_ERROR, 0, 0, 0, 0); t1 = now(); printf("tex_parameteri: %.2f M/s\n", T / (t1 - t0) / 1e6);
+        static uint8_t px[32 * 32 * 4]; const int U = 20000; t0 = now();
+        for (int i = 0; i < U; ++i) { struct pk q; pk_init(&q); q.a[0] = GL_TEXTURE_2D; q.a[4] = 32; q.a[5] = 32; q.a[6] = GL_RGBA; q.a[7] = GL_UNSIGNED_BYTE; pk_ptr(&q, 8, px, sizeof px); pk_send(&w, DG_OP_tex_sub_image2D, c, 0, &q, NULL); }
+        w_call(&w, c, DG_ERROR, 0, 0, 0, 0); t1 = now(); printf("tex_sub_image2D 32x32: %.0f k/s\n", U / (t1 - t0) / 1e3);
+    }
     { /* cost of zero-initialised new storage: 1024x768 RGBA8 and 256x256 textures defined without data */
         uint32_t tx = w_gen1(&w, c, DG_OP_gen_textures); w_op(&w, c, DG_OP_bind_texture, GL_TEXTURE_2D, tx, 0, 0);
         static const int dims[][2] = { { 1024, 768 }, { 256, 256 } };
