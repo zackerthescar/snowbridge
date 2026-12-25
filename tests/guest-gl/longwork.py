@@ -2,11 +2,19 @@
 """longwork.py sl|lion [out.csv] : do long GPU operations panic or freeze an SMP=2 guest?  (acceptance for the async waits)
 
 Run inside `nix develop` after `vm.sh snap` and `build.sh`. Boots throwaway overlays of guest/work/apps/<os>.qcow2 (never
-written), runs tests/guest-gl/longwork.c for OpenCL (clFinish, clWaitForEvents) and GLSL (glFinish, glReadPixels) at
-0.5/1/2/5/20 s (GL up to 2 s: see GL_MAX_SECONDS) with a second thread of the same process doing mmap/munmap/fork, reboots after a panic or hang, and checks
-UI liveness during operations without that thread (CL 5 and 20 s, GL 2 s). Writes CSV (default guest/work/apps/longwork-<os>.csv)
-and ends with "SUMMARY <os> pass=N fail=N skipped=N"; exit status 0 only if everything passed.
-After a failure the longer durations of that operation are skipped. UI "frozen" (no screen update within 8 s) fails."""
+written) and runs tests/guest-gl/longwork.c, with a second thread of the same process doing mmap/munmap/fork, and again
+without it while probing UI liveness (screen update, ssh).
+
+Default: one trivial draw/kernel and no calibration; the long wait is an ARTIFICIAL host-side delay (SNOWBRIDGE_TEST_SLOW_FINISH_MS / _CL_MS, exact, no GPU
+load), for OpenCL (clFinish, clWaitForEvents) and glFinish at 0.5/1/2/5/20 s; one boot per duration, because the delay
+applies to every such call in the guest. glReadPixels has no delay hook.
+REAL=1: real GPU work instead. CL up to 20 s; GL only up to GL_MAX_SECONDS: this GPU drives the host desktop, and a
+draw of ~4.5 s is killed by the driver (Xid 109) with no GL error in the guest.
+In both modes the whole run stops at the first host Xid.
+
+ONLY=cl:stress,gl:none and DUR=1,5 narrow the cases. Writes CSV (default guest/work/apps/longwork-<os>.csv), ends with
+"SUMMARY <os> mode=delay|real pass=N fail=N skipped=N"; exit status 0 only if everything passed. After a failure the
+longer durations of that operation are skipped. A screen update later than 3 s after input is "ui-frozen"."""
 import csv, os, re, subprocess, sys, threading, time
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 W = os.path.join(ROOT, "guest", "work", "apps")
@@ -20,9 +28,9 @@ DISK = os.path.join(W, "throwaway-%s.qcow2" % OSN)
 ENV = dict(os.environ, OS=OSN, SMP="2", DISK=DISK)
 OPS = [("cl", "finish"), ("cl", "events"), ("gl", "finish"), ("gl", "readpixels")]
 DURATIONS = [0.5, 1, 2, 5, 20]
-# A single GLSL draw of about 4.5 s is killed by the NVIDIA driver (host kernel "Xid 109 CTX SWITCH TIMEOUT") on the GPU
-# that also drives the desktop, and the guest sees no GL error: do not go there.
-GL_MAX_SECONDS = 2
+# Longest real GLSL draw on the GPU that also drives the host desktop.
+GL_MAX_SECONDS = 1
+REAL = bool(os.environ.get("REAL"))
 
 def ssh(cmd, timeout):
     try:
@@ -35,8 +43,10 @@ class Guest:
     def __init__(self):
         self.vm = self.q = None
 
-    def boot(self):
+    def boot(self, delay=None):
         self.stop()
+        if delay is not None:
+            ENV.update(SNOWBRIDGE_TEST_SLOW_FINISH_MS=str(int(delay * 1000)), SNOWBRIDGE_TEST_SLOW_CL_MS=str(int(delay * 1000)))
         for attempt in (1, 2, 3):
             if os.path.exists(DISK):
                 os.remove(DISK)
@@ -119,7 +129,7 @@ def xids(since):
 
 def run_one(g, op, mode, dur, stress):
     result = {}
-    cmd = "/tmp/longwork %s %s %s %s 2>&1" % (op, dur, mode, "stress" if stress else "")
+    cmd = "/tmp/longwork %s %s %s %s %s 2>&1" % (op, dur, mode, "stress" if stress else "none", "" if REAL else "delay")
     th = threading.Thread(target=lambda: result.update(zip(("rc", "out", "end"), ssh(cmd, int(dur * 6 + 90)) + (time.time(),))))
     began = time.time()
     th.start()
@@ -137,7 +147,9 @@ def run_one(g, op, mode, dur, stress):
     if result["rc"] == 0 and m:
         if probed and result["end"] - float(m.group(1)) > probed:
             screen_mid += " (probe before the operation)"; frozen = False
-        verdict = "host-xid" if xids(began) else "ui-frozen" if frozen else "ok"
+        verdict = "ui-frozen" if frozen else "ok"
+        if not REAL and float(m.group(1)) < 0.9 * dur:
+            verdict = "error: delay hook not effective (waited %s s)" % m.group(1)
         return verdict, m.group(1), m.group(2), m.group(3), ssh_mid, screen_mid, ""
     time.sleep(5)
     shot = os.path.join(W, "longwork-%s-%s-%s-%s.png" % (OSN, op, mode, dur))
@@ -150,24 +162,43 @@ def run_one(g, op, mode, dur, stress):
         verdict = "error: " + " ".join(result["out"].split())[-120:].replace(",", ";")
     return verdict, "", "", "", ssh_mid, screen_mid, shot
 
+def cases():
+    """(api, wait, seconds, second thread) ordered by duration, so that delay mode boots once per duration."""
+    out = []
+    for op, mode in OPS:
+        if not REAL and mode == "readpixels":
+            continue
+        cap = GL_MAX_SECONDS if REAL and op == "gl" else DURATIONS[-1]
+        out += [(op, mode, d, True) for d in DURATIONS if d <= cap]
+        out += [(op, mode, d, False) for d in ([x for x in (5, 20) if x <= cap] or [cap])]
+    only = os.environ.get("ONLY")   # e.g. ONLY=gl:none
+    if only:
+        out = [c for c in out if "%s:%s" % (c[0], "stress" if c[3] else "none") in only.split(",")]
+    if os.environ.get("DUR"):
+        out = [c for c in out if str(c[2]) in os.environ["DUR"].split(",")]
+    return sorted(out, key=lambda c: (c[2], not c[3]))
+
 def main():
     g = Guest()
     out = csv.writer(open(OUT, "w"), lineterminator="\n")
     out.writerow("os,api,wait,seconds,second_thread,result,took,unmaps,stall,ssh_during,screen_update_during,screenshot".split(","))
     counts = {"pass": 0, "fail": 0, "skipped": 0}
-    cases = [(op, mode, d, True) for op, mode in OPS for d in DURATIONS if op != "gl" or d <= GL_MAX_SECONDS]
-    cases += [(op, mode, d, False) for op, mode in OPS for d in ((5, 20) if op == "cl" else (GL_MAX_SECONDS,))]
-    only = os.environ.get("ONLY")   # e.g. ONLY=gl:none
-    if only:
-        cases = [c for c in cases if "%s:%s" % (c[0], "stress" if c[3] else "none") in only.split(",")]
     failed = {}
-    g.boot()
-    for op, mode, dur, stress in cases:
+    booted = None   # delay mode: the duration the running guest was booted with
+    for op, mode, dur, stress in cases():
+        xid = False
         if (op, mode, stress) in failed:
             row = ["skipped (failed at %s s)" % failed[op, mode, stress], "", "", "", "", "", ""]
             counts["skipped"] += 1
         else:
+            if g.vm is None or (not REAL and booted != dur):
+                g.boot(None if REAL else dur)
+                booted = dur
+            began = time.time()
             row = list(run_one(g, op, mode, dur, stress))
+            xid = xids(began) > 0
+            if xid:
+                row[0] = "host-xid"
             if row[0] == "ok":
                 counts["pass"] += 1
             else:
@@ -176,11 +207,15 @@ def main():
         line = [OSN, op, mode, dur, "stress" if stress else "none"] + row
         out.writerow(line)
         print(",".join(str(x) for x in line), flush=True)
+        if xid:
+            print("STOP: the host GPU reported an Xid; see journalctl -k -g Xid", flush=True)
+            break
         if row[0] in ("panic", "hang"):
-            g.boot()
+            g.stop()
     g.stop()
-    os.remove(DISK)
-    print("SUMMARY %s pass=%d fail=%d skipped=%d" % (OSN, counts["pass"], counts["fail"], counts["skipped"]), flush=True)
+    if os.path.exists(DISK):
+        os.remove(DISK)
+    print("SUMMARY %s mode=%s pass=%d fail=%d skipped=%d" % (OSN, "real" if REAL else "delay", counts["pass"], counts["fail"], counts["skipped"]), flush=True)
     sys.exit(0 if not counts["fail"] else 1)
 
 main()

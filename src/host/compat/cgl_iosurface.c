@@ -122,12 +122,8 @@ static int with_group_context(struct sb_group *g, int (*fn)(void *), void *arg)
     pthread_mutex_lock(&g->service_lock);
     int rc = -1;
     if (g->service == EGL_NO_CONTEXT) {
-        EGLint attr[] = { EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT_KHR, EGL_NONE };
         eglBindAPI(EGL_OPENGL_API);
-        EGLint core_attr[] = { EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 2, EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT_KHR, EGL_NONE };
-        EGLConfig cfg = EGL_NO_CONFIG_KHR;
-        g->service = eglCreateContext(d, cfg, g->canonical, attr);
-        if (g->service == EGL_NO_CONTEXT) g->service = eglCreateContext(d, cfg, g->canonical, core_attr);
+        g->service = sb_create_shared_egl_context(g->canonical);             /* same robustness/priority attributes as the group's contexts */
     }
     if (g->service != EGL_NO_CONTEXT) {
         EGLContext prev = eglGetCurrentContext();

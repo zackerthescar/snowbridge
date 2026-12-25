@@ -16,6 +16,11 @@ int main(int argc, char **argv)
     double t00 = now(); struct DGReply fr = w_send(&w, DG_OP_finish, c, DG_REPLY, NULL, NULL, 0, NULL); double d0 = now() - t00;
     printf("slow executing command: error=%u after %.2f s\n", fr.error, d0);
     CHECK(!w.failed && fr.error != 0xdeadbeef && d0 > 3.0 && d0 < 8.0);
+    /* 0b. what a guest glFinish really sends (flush_drawable_state with args[0]=1) and a drawable readback are slow too */
+    { uint64_t fa[16] = { 1 }; t00 = now(); fr = w_send(&w, DG_FLUSH_DRAWABLE_STATE, c, DG_REPLY, fa, NULL, 0, NULL); d0 = now() - t00;
+      printf("slow flush_drawable_state(finish): error=%u after %.2f s\n", fr.error, d0); CHECK(!w.failed && d0 > 3.0 && d0 < 8.0);
+      uint8_t *img = malloc(64 * 48 * 4); t00 = now(); int rr = w_read_drawable(&w, c, 64, 48, img); d0 = now() - t00; free(img);
+      printf("slow drawable readback: rc=%d after %.2f s\n", rr, d0); CHECK(rr == 0 && !w.failed && d0 > 3.0 && d0 < 8.0); }
     /* 1. half a message header, then wait for a reply that can never come */
     struct DGMessage m; memset(&m, 0, sizeof m); m.op = DG_ERROR; m.flags = DG_REPLY;
     CHECK(w_write(&w, &m, sizeof m / 2) == 0);

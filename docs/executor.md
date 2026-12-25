@@ -216,3 +216,16 @@ waits, and cannot move an open glBegin between vCPUs).
 read()/write() would not block - read: a reply byte, EOF or error is available; write: `bytes` fit the request ring, or (larger) the executor is idle
 and can consume it, i.e. no long-running command is in the way - else 0 after timeout_ns (0 = poll).  A concurrent shutdown() wakes waiters (returns 1).
 Inline streams: always 1.  Test: timeout.c (poll, timeout, executing command, large write, shutdown wake).
+
+## GPU reset handling and context priority
+Contexts are created with `EGL_CONTEXT_OPENGL_RESET_NOTIFICATION_STRATEGY = EGL_LOSE_CONTEXT_ON_RESET` and `EGL_IMG_context_priority = LOW`
+(both available on NVIDIA 620.x and Mesa; fallbacks without either; `SNOWBRIDGE_GL_ROBUST=0`, `SNOWBRIDGE_GL_PRIORITY=medium` disable).  All helper
+contexts of a share group (completion queues, IOSurface service context) use the same attributes (a robust and a non-robust context cannot
+share objects).  `glGetError`-style cost is avoided: `SBCGLResetStatus` polls `glGetGraphicsResetStatus` at most every 10 ms per context, after commands that wait for
+the GPU (replies, finish/flush) and every 256th command.  On GUILTY/INNOCENT/UNKNOWN the executor logs "GPU RESET detected ..." and closes that guest's stream
+(the guest process loses its GL connection; the device closes the exchange).  What is possible: the guilty context's GL objects are gone with the
+context, so a transparent recovery of that process is impossible; processes whose contexts the driver did not reset (NVIDIA Xid 109 kills the offending
+channel only) keep running, WindowServer included; if the driver reports INNOCENT resets for other contexts those streams are closed too.
+Not possible: splitting a single long draw (the TDR-style watchdog is per submission).  Priority LOW is requested and reads back as LOW
+(eglQueryContext) on both drivers; whether the scheduler honours it was not measured (no long draws on the display GPU).
+Test: tests/host-gl/reset.c with `SNOWBRIDGE_TEST_FAKE_RESET=n` (the n-th poll reports GUILTY): stream A is closed with the log line, stream B keeps working.

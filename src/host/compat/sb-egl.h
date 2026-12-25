@@ -34,6 +34,7 @@ struct sb_ctx {
     int transform_hint;             /* GL_TRANSFORM_HINT_APPLE (0 = GL_DONT_CARE default) */
     int draw_fbo;                   /* currently bound DRAW framebuffer as seen by the bind hooks (cgl_iosurface.c) */
     struct { GLint fbo; unsigned gen, epoch; int n; GLuint tex[8]; int valid; } dc;   /* draw-target cache for IOSurface dirty marking */
+    unsigned reset_status; uint64_t reset_polled;   /* GPU reset detection (SBCGLResetStatus) */
     int in_begin;                   /* between glBegin and glEnd as seen through the hooks */
     char version_string[160], glsl_string[32];
     char *extension_string;         /* guest-facing host extensions + emulated APPLE ones (apple_emul.c) */   /* guest-visible GL_VERSION / GLSL version (apple_emul.c) */
@@ -68,3 +69,5 @@ int sb_debug_enabled(void);
 #endif
 
 void sb_group_wait_handoff(struct sb_group *g);
+
+EGLContext sb_create_shared_egl_context(EGLContext share);

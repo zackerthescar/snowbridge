@@ -2225,6 +2225,15 @@ static int DGHeaderValid(const struct DGMessage *header)
 #endif
               ) || !(header->flags&DG_REPLY))));
 }
+#ifdef __linux__
+/* test-only: SNOWBRIDGE_TEST_SLOW_FINISH_MS delays everything a guest glFinish / readback really sends (see tests/host-gl/timeout.c) */
+static void SBTestSlowOp(uint32_t op,uint64_t arg0)
+{
+    static int slow=-1;if(slow<0){const char *e=getenv("SNOWBRIDGE_TEST_SLOW_FINISH_MS");slow=e?atoi(e):0;}
+    if(slow>0&&(op==DG_OP_finish||op==DG_OP_read_pixels||op==DG_READ_DRAWABLE||op==DG_READ_DRAWABLE_RECT||op==DG_READ_IOSURFACE_TEXTURE||op==DG_TEXTURE_READ||
+        ((op==DG_FLUSH_DRAWABLE_STATE||op==DG_FLUSH_IOSURFACE_STATE)&&arg0==1)))usleep((useconds_t)slow*1000);
+}
+#endif
 static volatile int dg_error_empty_replies=1; /* Same-boot owned-renderer A/B. */
 static int DGInterpreterFastReadCommand(struct DGInterpreter *s,int fd,struct DGMessage *header)
 {
@@ -2261,6 +2270,9 @@ static int DGInterpreterFastRead(struct DGInterpreter *s,int fd,struct DGMessage
 #endif
 #ifdef VIM_PASSTHROUGH_OPENGL_COMMAND_TIMING
     uint64_t began=DGCommandTimingBegin();
+#endif
+#ifdef __linux__
+    SBTestSlowOp(header->op,header->args[0]);
 #endif
     int result=DGInterpreterFastReadCommand(s,fd,header);
 #ifdef VIM_PASSTHROUGH_OPENGL_COMMAND_PROFILE
@@ -3126,6 +3138,7 @@ static void SBDumpDraw(const struct DGMessage *m,const char *when)
 static int SBOplogEnabled(void){static int v=-1;if(v<0)v=getenv("SNOWBRIDGE_GL_OPLOG")!=NULL;return v;}
 #include "sb-writeops.h"
 void sb_iosurface_note_draw_after(void);
+unsigned SBCGLResetStatus(unsigned);
 static int SBOpMayWrite(uint32_t op){return op<SB_WRITEOPS_N?sb_op_writes[op]:(op==DG_DRAW||op==DG_DRAW_INSTANCED_ARRAYS);}
 static int DGInterpretObserved(struct DGInterpreter *,int,struct DGMessage *);
 static int DGInterpret(struct DGInterpreter *s,int fd,struct DGMessage *m)
@@ -3134,10 +3147,15 @@ static int DGInterpret(struct DGInterpreter *s,int fd,struct DGMessage *m)
      * FBO of the context that executed it as GPU-dirty (display lists, instanced/base-vertex draws, clear-buffer, imaging,
      * VIM-internal copies ...). */
     uint32_t op=m->op;
-    {static int slow=-1;if(slow<0){const char *e=getenv("SNOWBRIDGE_TEST_SLOW_FINISH_MS");slow=e?atoi(e):0;}
-     if(slow>0&&op==DG_OP_finish)usleep((useconds_t)slow*1000);}   /* test hook: an artificially long executing command */
+    SBTestSlowOp(op,m->args[0]);
     int r=DGInterpretObserved(s,fd,m);
     if(SBOpMayWrite(op))sb_iosurface_note_draw_after();
+    /* GPU reset detection: after commands that wait for the GPU (replies, finish) and every 256th command otherwise. */
+    {static __thread unsigned count;
+     if(!r&&((++count&255)==0||op==DG_OP_finish||op==DG_OP_flush||(m->flags&DG_REPLY))){
+        unsigned st=SBCGLResetStatus(10);
+        if(st){fprintf(stderr,"snowbridge-gl: GPU RESET detected (%s context reset, 0x%x) - the guest GL context is lost; closing its stream (other guest "
+            "processes keep running unless the driver reset them too)\n",st==0x8253?"guilty":st==0x8254?"innocent":"unknown",st);r=-1;}}}
     return r;
 }
 #endif

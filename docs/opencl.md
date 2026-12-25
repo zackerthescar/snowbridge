@@ -114,4 +114,6 @@ Keeps `OpenCL.apple` (pristine), creates `OpenCS` = Apple's binary with LC_ID_DY
   NVIDIA 620.85 before the change: a new 256 B..1 MiB buffer showed a released buffer's bytes; all guest processes are
   one host process, so the driver clears nothing between them. Images are zeroed the same way (no leak was reproduced
   for them). Not covered: `__local` and private kernel memory, which OpenCL leaves undefined.
+* `SNOWBRIDGE_TEST_SLOW_CL_MS` (test only): delays every clFinish / clWaitForEvents on the host by that long, for the
+  long-operation tests (tests/guest-gl/longwork.py) without loading the GPU.
 * SL's sshd sometimes does not listen after boot (launchd race, see docs/kiloscale/guest-mac-notes.md): reload ssh.plist in Terminal.

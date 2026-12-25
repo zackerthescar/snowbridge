@@ -21,6 +21,7 @@
 #include <strings.h>
 #include <errno.h>
 #include <pthread.h>
+#include <time.h>
 #include "../PassthroughOpenCL/passthrough-opencl-wire.h"
 _Static_assert(sizeof(struct VIMCLHelloHeader) == sizeof(struct DGMessage),
                "VIMCLHelloHeader must match DGMessage layout");
@@ -831,6 +832,13 @@ static void VIMCLHostHandle(struct VIMCLHostState *st, int fd, const struct VIMC
     void *out_buf = NULL;
     cl_int err = CL_SUCCESS;
     cl_event wait_stack[64];
+
+    /* test only: an exact, GPU-free long operation for the asynchronous-wait acceptance (tests/guest-gl/longwork.py) */
+    if (req->op == VIM_CL_OP_FINISH || req->op == VIM_CL_OP_WAIT_FOR_EVENTS) {
+        const char *e = getenv("SNOWBRIDGE_TEST_SLOW_CL_MS");
+        long ms = e ? atol(e) : 0;
+        if (ms > 0) { struct timespec d = { ms / 1000, (ms % 1000) * 1000000L }; nanosleep(&d, NULL); }
+    }
 
     switch (req->op) {
     case VIM_CL_OP_GET_DEVICES: {

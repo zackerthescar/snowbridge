@@ -11,6 +11,7 @@
  */
 #define _GNU_SOURCE 1
 #include "sb-egl.h"
+#include <time.h>
 #include <GL/gl.h>
 #include <GL/glext.h>
 #include <stdio.h>
@@ -125,11 +126,34 @@ static EGLContext create_egl(int profile, EGLContext share, int *maj_out, int *m
                               attr[k++] = EGL_CONTEXT_MINOR_VERSION; attr[k++] = try_list[i][1]; }
         attr[k++] = EGL_CONTEXT_OPENGL_PROFILE_MASK;
         attr[k++] = profile == P_COMPAT ? EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT_KHR : EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT_KHR;
-        attr[k++] = EGL_NONE;
-        EGLContext c = eglCreateContext(d, g_noconfig ? EGL_NO_CONFIG_KHR : g_config, share, attr);
+        /* Robustness (reset notification) + low context priority, with fallbacks: a GPU reset (e.g. NVRM Xid 109 on a very long guest
+         * draw) must be visible to the executor (SBCGLResetStatus) instead of silently producing wrong pixels, and guest GL work should
+         * not starve the host desktop.  SNOWBRIDGE_GL_ROBUST=0 / SNOWBRIDGE_GL_PRIORITY=medium turn them off. */
+        int want_robust = !(getenv("SNOWBRIDGE_GL_ROBUST") && !strcmp(getenv("SNOWBRIDGE_GL_ROBUST"), "0"));
+        int want_low = !(getenv("SNOWBRIDGE_GL_PRIORITY") && !strcmp(getenv("SNOWBRIDGE_GL_PRIORITY"), "medium"));
+        EGLContext c = EGL_NO_CONTEXT;
+        int combos[4][2] = { { want_robust, want_low }, { want_robust, 0 }, { 0, want_low }, { 0, 0 } };
+        for (int v = 0; v < 4 && c == EGL_NO_CONTEXT; ++v) {
+            int robust = combos[v][0], low = combos[v][1];
+            if (v > 0 && robust == combos[v - 1][0] && low == combos[v - 1][1]) continue;          /* collapsed duplicate */
+            EGLint a2[24]; int n = 0; for (int q = 0; q < k; ++q) a2[n++] = attr[q];
+            if (robust) { a2[n++] = 0x31BD /* EGL_CONTEXT_OPENGL_RESET_NOTIFICATION_STRATEGY */; a2[n++] = 0x31BF /* EGL_LOSE_CONTEXT_ON_RESET */; }
+            if (low) { a2[n++] = 0x3100 /* EGL_CONTEXT_PRIORITY_LEVEL_IMG */; a2[n++] = 0x3103 /* EGL_CONTEXT_PRIORITY_LOW_IMG */; }
+            a2[n++] = EGL_NONE;
+            c = eglCreateContext(d, g_noconfig ? EGL_NO_CONFIG_KHR : g_config, share, a2);
+            if (c != EGL_NO_CONTEXT) { static int logged; if (!logged++) fprintf(stderr, "snowbridge-gl: contexts created with reset notification %s, priority %s\n", robust ? "on" : "off", low ? "low" : "default"); }
+        }
         if (c != EGL_NO_CONTEXT) { if (maj_out) { *maj_out = try_list[i][0]; *min_out = try_list[i][1]; } return c; }
     }
     return EGL_NO_CONTEXT;
+}
+
+/* a helper context sharing with `share` (service pulls etc.): must use the same attributes as the group's contexts */
+EGLContext sb_create_shared_egl_context(EGLContext share)
+{
+    EGLContext c = create_egl(P_COMPAT, share, NULL, NULL);
+    if (c == EGL_NO_CONTEXT) c = create_egl(P_CORE32, share, NULL, NULL);
+    return c;
 }
 
 /* ------------------------------------------------------------------ probe */
@@ -525,4 +549,28 @@ void sb_group_wait_handoff(struct sb_group *g)
     GLsync f = g->handoff;
     if (f && glClientWaitSync(f, GL_SYNC_FLUSH_COMMANDS_BIT, 2000000000ull) == GL_WAIT_FAILED) f = 0;
     pthread_mutex_unlock(&g->lock);
+}
+
+/* ---- GPU reset detection (EGL/GL robustness) ----
+ * Returns 0 when fine, else the GL reset status of the CURRENT context (GL_GUILTY_CONTEXT_RESET 0x8253, INNOCENT 0x8254, UNKNOWN 0x8255).
+ * Cheap: at most one glGetGraphicsResetStatus per `min_interval_ms` per context.  SNOWBRIDGE_TEST_FAKE_RESET=<n> makes the n-th
+ * poll report GUILTY (test hook; nothing is touched on the GPU). */
+unsigned SBCGLResetStatus(unsigned min_interval_ms)
+{
+    CGLContextObj cur = CGLGetCurrentContext(); if (!cur) return 0;
+    struct sb_ctx *c = SB_CTX(cur);
+    if (c->reset_status) return c->reset_status;                           /* sticky */
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    uint64_t now = (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
+    if (c->reset_polled && now - c->reset_polled < min_interval_ms) return 0;
+    c->reset_polled = now ? now : 1;
+    static int fake = -1; static int polls;
+    if (fake < 0) { const char *e = getenv("SNOWBRIDGE_TEST_FAKE_RESET"); fake = e ? atoi(e) : 0; }
+    if (fake > 0 && ++polls == fake) { c->reset_status = 0x8253; return c->reset_status; }
+    typedef unsigned (*fn)(void); static fn f; static int looked;
+    if (!looked) { looked = 1; f = (fn)eglGetProcAddress("glGetGraphicsResetStatus"); if (!f) f = (fn)eglGetProcAddress("glGetGraphicsResetStatusARB");
+                   if (!f) f = (fn)eglGetProcAddress("glGetGraphicsResetStatusKHR"); }
+    if (!f) return 0;
+    unsigned st = f(); if (st) c->reset_status = st;
+    return st;
 }

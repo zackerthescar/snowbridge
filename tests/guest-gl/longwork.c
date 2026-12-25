@@ -1,4 +1,4 @@
-/* longwork cl|gl SECONDS finish|events|readpixels [stress]
+/* longwork cl|gl SECONDS finish|events|readpixels stress|none [delay]
  * One long GPU operation (tiny footprint: 64 CL work-items / an 8x8 viewport) while another thread of the SAME process
  * (shared address space: its munmap must interrupt the CPU that runs the waiting thread) mmaps, touches and unmaps,
  * and forks. Reports the wait, and the longest stall seen by the other thread. */
@@ -84,13 +84,20 @@ int main(int argc, char **argv)
 {
     if (argc < 4) { fprintf(stderr, "usage\n"); return 2; }
     int gl = !strcmp(argv[1], "gl"), alt = !strcmp(argv[3], "events") || !strcmp(argv[3], "readpixels");
-    double want = atof(argv[2]); int stress = argc > 4;
+    double want = atof(argv[2]); int stress = argc > 4 && !strcmp(argv[4], "stress");
+    /* delay: the host makes the wait long by itself (SNOWBRIDGE_TEST_SLOW_*_MS); do one trivial item of work and NEVER scale
+     * it: a missing delay hook must show up as a short wait, not as a long draw on the host's display GPU. */
+    int delayed = argc > 5 && !strcmp(argv[5], "delay");
+    if (gl && !delayed && want > 1.0) { fprintf(stderr, "refusing a GL draw over 1 s: this GPU drives the host desktop\n"); return 2; }
     if (gl) gl_setup(); else cl_setup();
-    /* calibrate with short runs: grow until a run takes >= 50 ms, then scale */
-    unsigned outer = 1; double d = 0;
-    for (;;) { d = gl ? gl_run(outer, alt) : cl_run(outer, alt); d = gl ? gl_run(outer, alt) : cl_run(outer, alt); if (d >= 0.4 || outer > (1u << 26)) break;   /* long enough for the GPU to be at full clocks */ outer *= 2; }
-    unsigned target = (unsigned)(outer * want / d); if (!target) target = 1;
-    fprintf(stderr, "calibrated: outer=%u took %.3f s -> outer=%u\n", outer, d, target);
+    unsigned outer = 1, target = 1; double d = 0;
+    if (!delayed) {
+        /* calibrate with short runs: grow until a run is long enough for full GPU clocks, then scale; GL stays under 1 s */
+        double enough = gl ? 0.2 : 0.4;
+        for (;;) { d = gl ? gl_run(outer, alt) : cl_run(outer, alt); d = gl ? gl_run(outer, alt) : cl_run(outer, alt); if (d >= enough || outer > (1u << 26)) break; outer *= 2; }
+        target = (unsigned)(outer * want / d); if (!target) target = 1;
+        fprintf(stderr, "calibrated: outer=%u took %.3f s -> outer=%u\n", outer, d, target);
+    }
     pthread_t th; if (stress) pthread_create(&th, 0, churn, 0);
     usleep(300000); worst = 0; long u0 = unmaps;
     double took = gl ? gl_run(target, alt) : cl_run(target, alt);
