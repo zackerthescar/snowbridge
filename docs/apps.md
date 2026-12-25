@@ -62,4 +62,45 @@ KiloScale: "34 filters within 0.26 mean abs diff"; its script is not on disk, so
 * SL's sshd often does not listen after boot; the overlay retries the reload (com.kiloscale.sshfix loop).
 * Once, on the first boot with 95ea695's QEMU, Finder showed "The disk you inserted was not readable".
 * /Library/Logs/DiagnosticReports collects configd crash reports on boot.
-* Not done: Lion (desktop not showing when last checked), 2560x1440, Dashboard ripple.
+* Not done in that round: Lion, 2560x1440, Dashboard ripple.
+
+## Round 2: HEAD 311d0e8 (includes 7675d01), executor built from HEAD, QEMU sha 53dc7900
+`vm.sh` now mirrors run.sh: `RES=WxH` (firmware mode + panel), `GPU_PRESENT=1`, ESP on NVMe (the "disk not readable" dialog is gone).
+The default screen is now 1280x800.
+
+### SL regression check (1280x800)
+* Compositor latency (cmd+1/cmd+2 to screendump change), 10x: 0.59-0.64 s every time; no stalls. (That floor is mostly PNG
+  encoding; raw PPM screendumps give 0.21 s.)
+* glprobe passes, renderer list shows the GPU with 2047 MiB.
+* CI set: unchanged, 26 match (mean 0.031) / 15 differ (bug 2 is still open).
+* QC savers Arabesque/Shell/Spectrum: start, render solid black. Flurry correct.
+
+### 2560x1440 (SL)
+| what | result |
+|---|---|
+| desktop | correct |
+| latency, 10x (PPM) | 0.28 s once, then 0.21 s |
+| OpenArena full screen, default cap | 57-65 fps |
+| OpenArena full screen, uncapped | 59-62 fps (game at 100% of a guest CPU). KiloScale: 75 (window mode unstated) |
+| OpenArena 1024x640 window on that desktop, uncapped | 27-166 fps, median ~55 (WindowServer 48% CPU) |
+| same two with GPU_PRESENT=1 | full screen 36-51; window 43-114, median ~76 |
+Six samples each with a moving game, so treat them as ranges.
+
+* **Quit hang**: `killall` (SIGTERM) on full-screen OpenArena left it alive and the screen frozen on its last frame. Sample:
+  the signal arrived inside `DGReadDrawable` (frame readback in the replacement GL library, lock held); ioquake3's handler
+  calls `glDeleteTextures`, which takes the same lock: self-deadlock. `kill -9` recovers the desktop. Seen once.
+
+### Lion 10.7.5 (1280x800, default publication, 1 vCPU)
+| what | result |
+|---|---|
+| desktop | correct |
+| glprobe 32/64 | GPU renderer, 2047 MiB, all PASS |
+| cltest -g -b, x86_64 and i386 | 44/44 |
+| latency, 10x (PPM) | 0.21-0.42 s; the first toggle had no visible change within 10 s (window was not yet active) |
+| CI set | 25 match (mean 0.036) / 16 differ (SL's 15 + CIAffineTile) |
+| CI full-screen chain | 7.5 fps, on-screen vs software 58 levels (wrong, as SL) |
+| OpenArena 1024x640, default cap / uncapped | 48-62 / 40-70 fps (KiloScale Lion: 57 at 2560x1440) |
+| Xonotic 1024x640 | 97-123 fps, correct |
+| Flurry, **Arabesque** | both render correctly (so the black QC savers are SL-only) |
+* Once on each OS a Finder icon view was blank (also in the guest's screencapture) after Core Image runs, until the view was
+  toggled. Not reproduced when tried on purpose.

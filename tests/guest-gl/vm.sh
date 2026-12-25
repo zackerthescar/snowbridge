@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Private app-test VM (tests/guest-gl). Frozen QEMU + executor copies, own overlay/vars/ESP/QMP, ssh 2293 (sl) / 2294 (lion).
 #   tests/guest-gl/vm.sh snap     copy the current QEMU binary and libsnowbridge-host.so to guest/work/apps/snap/
-#   tests/guest-gl/vm.sh run      boot (inside nix develop). OS=sl|lion PANEL_W/PANEL_H EVENT_SCANOUT=0|1
+#   tests/guest-gl/vm.sh run      boot (inside nix develop). OS=sl|lion RES=WxH (default 1280x800: firmware mode + panel) EVENT_SCANOUT=0|1 GPU_PRESENT=1
 #   tests/guest-gl/vm.sh ssh ...  |  tests/guest-gl/vm.sh scp src... kiloscale@127.0.0.1:dest
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -31,9 +31,11 @@ run)
     DISK=$W/$OSN.qcow2; VARS=$W/OVMF_VARS-$OSN.fd; ESP=$W/esp-$OSN.img
     [ -f "$DISK" ] || cp --reflink=auto "$ROOT/guest/work/cl/$OSN.qcow2" "$DISK"   # OpenCL + GL payload already installed
     [ -f "$VARS" ] || { cp "$ROOT/guest/work/cl/OVMF_VARS-$OSN.fd" "$VARS"; chmod u+w "$VARS"; }
-    [ -f "$ESP" ] || python3 "$ROOT/guest/mac/build-esp.py" --os "$OSN" --vim --output "$ESP" --timeout 3 >"$W/esp-$OSN.log" 2>&1
+    # ESP is rebuilt each boot (same recipe as guest/mac/run.sh, incl. the firmware resolution)
+    RES=${RES:-1280x800}; PANEL_W=${RES%x*}; PANEL_H=${RES#*x}
+    python3 "$ROOT/guest/mac/build-esp.py" --os "$OSN" --vim --resolution "${PANEL_W}x${PANEL_H}@32" --output "$ESP" --timeout 3 ${GPU_PRESENT:+--gpu-presentation} >"$W/esp-$OSN.log" 2>&1
     [ "$OSN" = sl ] && export VIM_PASSTHROUGH_OPENGL_MAX_VRAM_MB=${VIM_PASSTHROUGH_OPENGL_MAX_VRAM_MB:-2047}
-    svga="vmware-svga,addr=0x4,passthrough-opengl-bridge=on,vgamem_mb=512,passthrough-opengl-panel-width=${PANEL_W:-1280},passthrough-opengl-panel-height=${PANEL_H:-800},gl-library=$SNAP/libsnowbridge-host.so"
+    svga="vmware-svga,addr=0x4,passthrough-opengl-bridge=on,vgamem_mb=512,passthrough-opengl-panel-width=$PANEL_W,passthrough-opengl-panel-height=$PANEL_H,gl-library=$SNAP/libsnowbridge-host.so"
     [ "${EVENT_SCANOUT:-0}" = 1 ] && svga+=",event-scanout=on"
     rm -f "$W/$OSN.qmp" "$W/$OSN.vnc"
     exec systemd-run --user --scope --quiet -p MemoryMax=8G -p MemorySwapMax=0 --unit="apps-vm-$OSN-$$" "$SNAP/qemu" \
@@ -43,7 +45,7 @@ run)
       -global ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off \
       -device isa-applesmc,osk="ourhardworkbythesewordsguardedpleasedontsteal(c)AppleComputerInc" -smbios type=2 \
       -drive if=pflash,format=raw,readonly=on,file="$OVMF_FD/OVMF_CODE.fd" -drive if=pflash,format=raw,file="$VARS" \
-      -drive if=none,id=esp,format=raw,file="$ESP" -device ide-hd,drive=esp,bus=ide.0,bootindex=0 \
+      -drive if=none,id=esp,format=raw,file="$ESP" -device nvme,drive=esp,serial=SBFIRMWAREESP,bootindex=0,addr=0x7 \
       -drive if=none,id=hd0,format=qcow2,file="$DISK",discard=unmap -device ide-hd,drive=hd0,bus=ide.1,bootindex=1 \
       -device usb-ehci,id=ehci,addr=0x2 -device usb-kbd,bus=ehci.0 -device usb-tablet,bus=ehci.0 \
       -netdev user,id=n0,hostfwd=tcp:127.0.0.1:$PORT-:22 -device e1000-82545em,netdev=n0,addr=0x3 \
