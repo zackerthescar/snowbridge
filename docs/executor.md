@@ -210,3 +210,9 @@ command with a 0.7 s timeout completes; a half request + read is cancelled after
 `SNOWBRIDGE_TEST_SLOW_FINISH_MS` is a test-only delay for DG_OP_finish).
 Inline mode (`VIM_PASSTHROUGH_OPENGL_INLINE=1`) is **ignored** on Linux unless `SNOWBRIDGE_ALLOW_INLINE=1` (it runs the executor on the vCPU thread, has unbounded
 waits, and cannot move an open glBegin between vCPUs).
+
+## SBStreamWait (optional helper for the embedding device)
+`int SBStreamWait(void *stream, int for_write, size_t bytes, uint64_t timeout_ns)` (exported, dlsym it like SBDisplayRegister): 1 when the next
+read()/write() would not block - read: a reply byte, EOF or error is available; write: `bytes` fit the request ring, or (larger) the executor is idle
+and can consume it, i.e. no long-running command is in the way - else 0 after timeout_ns (0 = poll).  A concurrent shutdown() wakes waiters (returns 1).
+Inline streams: always 1.  Test: timeout.c (poll, timeout, executing command, large write, shutdown wake).

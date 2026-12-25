@@ -3405,6 +3405,18 @@ static ssize_t DGInprocessWritev(void *s,const struct iovec *v,int n) {return DG
 #endif
 static int DGInprocessShutdown(void *s) {return DGMemoryStreamShutdown(s);}
 static int DGInprocessClose(void *s) {return DGMemoryStreamCloseAndWait(s);}
+#ifdef __linux__
+int DGMemoryStreamWait(struct DGMemoryStream *,int,size_t,uint64_t);
+/* Optional helper for the embedding device (dlsym'd like SBDisplayRegister): returns 1 when the next read()/write() on `stream` would not block
+ * (for_write=0: a reply byte, EOF or error is available; for_write=1: a write of `bytes` completes without waiting on a running command), else 0
+ * after timeout_ns (0 = poll).  Safe against a concurrent shutdown() (returns 1 so the caller observes the error). Inline streams: always 1. */
+__attribute__((visibility("default")))
+int SBStreamWait(void *stream,int for_write,size_t bytes,uint64_t timeout_ns)
+{
+    if(!stream||dg_inprocess_inline)return 1;
+    return DGMemoryStreamWait((struct DGMemoryStream *)stream,for_write,bytes,timeout_ns);
+}
+#endif
 __attribute__((visibility("default")))
 const struct VIMGLInprocessAPI *VIMPassthroughOpenGLInprocessGetAPI(uint32_t version,uint32_t bytes)
 {

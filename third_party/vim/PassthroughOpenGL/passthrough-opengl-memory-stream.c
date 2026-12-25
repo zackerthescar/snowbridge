@@ -100,7 +100,8 @@ static int DGMemoryWaitX(struct DGMemoryStream *s,pthread_cond_t *cond,int serve
 {
     if(server){
         unsigned *flag=writing?&s->server_blocked_writing:&s->server_blocked_reading;
-        ++*flag;int e=pthread_cond_wait(cond,&s->lock);--*flag;return e;
+        ++*flag;if(!writing)pthread_cond_broadcast(&s->writable[0]);   /* a client waiting to write a large request can proceed now */
+        int e=pthread_cond_wait(cond,&s->lock);--*flag;return e;
     }
     long ms=dg_io_timeout_ms();if(ms<=0)return pthread_cond_wait(cond,&s->lock);
     struct timespec dl;clock_gettime(CLOCK_REALTIME,&dl);
@@ -235,3 +236,28 @@ int DGMemoryStreamClose(struct DGMemoryStream *s)
 {return DGMemoryClose(s,0);}
 int DGMemoryStreamCloseAndWait(struct DGMemoryStream *s)
 {return DGMemoryClose(s,1);}
+
+#ifdef __linux__
+/* SBStreamWait support: 1 when the next client call would not block (see passthrough-opengl-host.c SBStreamWait). */
+int DGMemoryStreamWait(struct DGMemoryStream *s,int for_write,size_t bytes,uint64_t timeout_ns)
+{
+    if(!s)return 1;
+    struct timespec dl;int timed=timeout_ns>0;
+    if(timed){clock_gettime(CLOCK_REALTIME,&dl);dl.tv_sec+=timeout_ns/1000000000ull;dl.tv_nsec+=(long)(timeout_ns%1000000000ull);
+        if(dl.tv_nsec>=1000000000L){dl.tv_sec++;dl.tv_nsec-=1000000000L;}}
+    pthread_mutex_lock(&s->lock);int ready;
+    for(;;){
+        if(s->closed||s->cancelled){ready=1;break;}
+        if(!for_write){struct DGMemoryRing *r=&s->ring[1];ready=r->used||r->borrowed_remaining;}
+        else{struct DGMemoryRing *r=&s->ring[0];
+            if(r->borrowed)ready=0;
+            else if(bytes<=DG_MEMORY_RING_BYTES-r->used&&bytes<=DG_MEMORY_RING_BYTES)ready=1;       /* fits in the ring */
+            else ready=s->server_blocked_reading&&!r->used;}                                           /* large write: executor idle and can consume it */
+        if(ready||!timed)break;
+        int e=pthread_cond_timedwait(for_write?&s->writable[0]:&s->readable[1],&s->lock,&dl);
+        if(e==ETIMEDOUT){ready=0;break;}
+        if(e){ready=1;break;}
+    }
+    pthread_mutex_unlock(&s->lock);return ready;
+}
+#endif
