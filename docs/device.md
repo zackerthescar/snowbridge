@@ -123,3 +123,12 @@ VIM's `slto_us=1000000` wraps XNU 1504's 32-bit `LockTimeOutTSC` when the guest 
 4.4 GHz, a tenth of Apple's default); 750000 -> 3299995503 (750 ms). Now 750000. Likely cause of the rare
 "Spinlock acquisition timed out" panic in `_pmap_enter` (1 in ~40 boots); the rate after the fix has not been measured.
 Lion sets no `slto_us` (default 250 ms fits).
+
+## OpenCL on the default disks (2026-12-25)
+`tests/device/opencl-install.py sl|lion` installed guest/opencl into `guest/images/{sl,lion}.qcow2` (rollback copies of
+disk + NVRAM: `guest/work/rollback/*.pre-opencl`) and verified on the SnowBridge device: `cltest -g -b` 45/45 in x86_64
+and i386 on both; Chess renders on both; screen saver Arabesque (Quartz Composer) renders on both, Flurry on SL (on Lion
+the saver switch did not take effect, the shot still showed Arabesque); clean shutdown. Evidence:
+`guest/work/ocl-default/`. The SL disk holds one panic report dated Dec 12 (predates SnowBridge; same
+"Spinlock acquisition timed out" class, without any `slto_us`), none new.
+SL panic-rate measurement with `slto_us=750000`: pending (waits for an idle host).

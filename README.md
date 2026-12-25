@@ -31,6 +31,18 @@ state directory takes a little longer; verbose boot text is shown before the des
    It replaces Apple's `GLEngine` (keeping a backup; `--uninstall` restores it) and adds `VMsvga2GA.plugin`. The kernel
    extensions are injected by OpenCore at boot and are not written to the disk.
 
+4. Optional: OpenCL on the host GPU. Until this step the guest keeps Apple's CPU OpenCL.
+   The guest framework is built here with a cross toolchain that needs **your own 10.6.3 install DVD image** for the
+   SDK (`SB_SL_DVD=/path/to/image`) and clones `cctools-port` from GitHub on first use:
+   ```
+   nix develop -c guest/opencl/build.sh                  # -> guest/work/opencl/{OpenCL-10.6,OpenCL-10.7,cltest}
+   # with the guest booted (nix run .#sl):
+   nix develop -c env OS=sl SSH_PORT=2222 REBOOT=1 guest/opencl/install.sh install    # lion: OS=lion SSH_PORT=2223
+   ```
+   It keeps Apple's binary as `OpenCL.apple` and rebuilds the dyld shared cache (a few minutes). `install.sh status` /
+   `uninstall` check or revert. It uses the ssh key `guest/work/ssh/id_rsa`, user `kiloscale` and passwordless sudo.
+   To check: copy `guest/work/opencl/cltest` into the guest and run `arch -x86_64 ./cltest -g -b` (and `-i386`).
+
 ### Options (environment variables)
 | | |
 |---|---|
