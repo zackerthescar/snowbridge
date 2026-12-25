@@ -112,3 +112,7 @@ and **no 10.6.8 update was needed**. Verified live: CGL context creation and ren
   (with zoom-to-fit, QEMU's default for devices taking size hints, the guest was shown at half size in a 640 px window).
 - `tests/device/window-test.py`: runs the packaged launcher on a private Xvfb in a clean environment with a fresh state
   directory, types and clicks through X, verifies in the guest, shuts the guest down (QEMU exits).
+- Launch checks must use the real session environment (NixOS exports a pipewire-jack `LD_LIBRARY_PATH` that broke QEMU;
+  a clean `env -i` test hid it). `window-test.py` now inherits `systemctl --user show-environment` (X11 on a private Xvfb),
+  `wayland-smoke.py` boots the launcher on a headless weston (the GTK Wayland backend). Audio (if added): pipewire/pa,
+  tested the same way.

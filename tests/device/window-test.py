@@ -14,15 +14,25 @@ def ssh(c):
     try: r = subprocess.run(SSH + [c], capture_output=True, text=True, timeout=60)
     except subprocess.TimeoutExpired: return 1, "timeout"
     return r.returncode, (r.stdout + r.stderr).strip()
-# a plain user environment: no dev shell, no access to the real desktop
-env = {k: os.environ[k] for k in ("HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "USER") if k in os.environ}
+# the user's real session environment (NixOS exports LD_LIBRARY_PATH etc.; a clean env hid a launch failure), only the
+# display redirected to the private X server so nothing appears on the desktop
+env = dict(os.environ)
+for l in subprocess.run(["systemctl", "--user", "show-environment"], capture_output=True, text=True).stdout.splitlines():
+    k, _, v = l.partition("=")
+    if v.startswith("$'"):
+        v = v[2:-1]
+    if k != "PATH":
+        env[k] = v
+for k in ("WAYLAND_DISPLAY", "XAUTHORITY", "IN_NIX_SHELL", "OVMF_FD", "QEMU", "GL_LIB"):
+    env.pop(k, None)
 env.update(PATH="/run/current-system/sw/bin", DISPLAY=":99", GDK_BACKEND="x11", SNOWBRIDGE_STATE=state, DISK=disk,
            EPHEMERAL="1", SSH_PORT="2299")
+print("LD_LIBRARY_PATH in launch env:", env.get("LD_LIBRARY_PATH", "<unset>")[:200], flush=True)
 x = subprocess.Popen(["Xvfb", ":99", "-screen", "0", "1600x1000x24", "-nolisten", "tcp"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 time.sleep(2)
 log = open("%s/%s.log" % (out, osn), "w")
 vm = subprocess.Popen([launcher], env=env, cwd="/tmp", stdout=log, stderr=log)
-xenv = dict(os.environ, DISPLAY=":99")
+xenv = {k: v for k, v in os.environ.items() if k != "WAYLAND_DISPLAY"}; xenv["DISPLAY"] = ":99"
 def xdo(*a): return subprocess.run(["xdotool", *a], env=xenv, capture_output=True, text=True).stdout.strip()
 def grab(name):
     subprocess.run(["import", "-window", "root", "%s/%s-%s.png" % (out, osn, name)], env=xenv)
