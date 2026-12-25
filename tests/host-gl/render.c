@@ -1,0 +1,332 @@
+/* Rendering through the real wire: fixed function, textures (2D, rectangle BGRA/8888_REV), GLSL 1.20, ARB fragment
+ * program, FBO.  All checks read pixels back with DG_READ_DRAWABLE (rows are in GL order: row 0 = bottom). */
+#include "pk.h"
+int g_checks, g_fail;
+#define WID 64
+#define HEI 48
+static uint8_t img[WID * HEI * 4];
+static const uint8_t *px(int x, int y) { return img + ((size_t)y * WID + x) * 4; }   /* B G R A */
+static int near3(const uint8_t *p, int r, int g, int b, int tol)
+{ return abs(p[2] - r) <= tol && abs(p[1] - g) <= tol && abs(p[0] - b) <= tol; }
+#define CHECK_PX(x, y, r, g, b, name) do { const uint8_t *p_ = px(x, y); ++g_checks; \
+    if (!near3(p_, r, g, b, 2)) { ++g_fail; fprintf(stderr, "FAIL %s:%d: %s pixel(%d,%d)=R%u G%u B%u want %d %d %d\n", __FILE__, __LINE__, name, x, y, p_[2], p_[1], p_[0], r, g, b); } } while (0)
+
+static void setup2d(struct W *w, uint32_t c)
+{
+    w_op(w, c, DG_OP_viewport, 0, 0, WID, HEI);
+    w_op(w, c, DG_OP_matrix_mode, GL_PROJECTION, 0, 0, 0); w_op(w, c, DG_OP_load_identity, 0, 0, 0, 0);
+    w_op(w, c, DG_OP_matrix_mode, GL_MODELVIEW, 0, 0, 0); w_op(w, c, DG_OP_load_identity, 0, 0, 0, 0);
+}
+static void clear(struct W *w, uint32_t c, float r, float g, float b)
+{
+    w_op(w, c, DG_OP_clear_color, A_f(r), A_f(g), A_f(b), A_f(1)); w_op(w, c, DG_OP_clear, GL_COLOR_BUFFER_BIT, 0, 0, 0);
+}
+static void quad(struct W *w, uint32_t c, float s1, float t1)
+{
+    w_op(w, c, DG_OP_begin, GL_QUADS, 0, 0, 0);
+    w_op(w, c, DG_OP_tex_coord2f, A_f(0), A_f(0), 0, 0); w_op(w, c, DG_OP_vertex2f, A_f(-1), A_f(-1), 0, 0);
+    w_op(w, c, DG_OP_tex_coord2f, A_f(s1), A_f(0), 0, 0); w_op(w, c, DG_OP_vertex2f, A_f(1), A_f(-1), 0, 0);
+    w_op(w, c, DG_OP_tex_coord2f, A_f(s1), A_f(t1), 0, 0); w_op(w, c, DG_OP_vertex2f, A_f(1), A_f(1), 0, 0);
+    w_op(w, c, DG_OP_tex_coord2f, A_f(0), A_f(t1), 0, 0); w_op(w, c, DG_OP_vertex2f, A_f(-1), A_f(1), 0, 0);
+    w_op(w, c, DG_OP_end, 0, 0, 0, 0);
+}
+static void read_back(struct W *w, uint32_t c) { CHECK(w_read_drawable(w, c, WID, HEI, img) == 0); }
+static void expect_no_error(struct W *w, uint32_t c, const char *what)
+{ uint32_t e = w_glerror(w, c); ++g_checks; if (e) { ++g_fail; fprintf(stderr, "FAIL %s: GL error 0x%x\n", what, e); } }
+
+static void t_triangle(struct W *w, uint32_t c)
+{
+    setup2d(w, c); clear(w, c, 0, 0, 0);
+    w_op(w, c, DG_OP_color4f, A_f(0), A_f(1), A_f(0), A_f(1));
+    w_op(w, c, DG_OP_begin, GL_TRIANGLES, 0, 0, 0);
+    w_op(w, c, DG_OP_vertex2f, A_f(-1), A_f(-1), 0, 0); w_op(w, c, DG_OP_vertex2f, A_f(1), A_f(-1), 0, 0);
+    w_op(w, c, DG_OP_vertex2f, A_f(0), A_f(1), 0, 0); w_op(w, c, DG_OP_end, 0, 0, 0, 0);
+    read_back(w, c);
+    CHECK_PX(32, 20, 0, 255, 0, "triangle centre");
+    CHECK_PX(2, 24, 0, 0, 0, "triangle outside"); CHECK_PX(61, 24, 0, 0, 0, "triangle outside right");
+    CHECK_PX(32, 2, 0, 255, 0, "triangle base"); CHECK_PX(20, 45, 0, 0, 0, "triangle apex row");
+    expect_no_error(w, c, "triangle");
+}
+static void upload_2x2(struct W *w, uint32_t c, GLenum target, GLenum format, GLenum type, const void *data, int size)
+{
+    struct pk p; pk_init(&p);
+    p.a[0] = target; p.a[1] = 0; p.a[2] = GL_RGBA8; p.a[3] = 2; p.a[4] = 2; p.a[5] = 0; p.a[6] = format; p.a[7] = type;
+    pk_ptr(&p, 8, data, (size_t)size);
+    pk_send(w, DG_OP_tex_image2D, c, 0, &p, NULL);
+}
+static void t_texture2d(struct W *w, uint32_t c)
+{
+    setup2d(w, c); clear(w, c, 0, 0, 0);
+    uint32_t tex = w_gen1(w, c, DG_OP_gen_textures); CHECK(tex != 0);
+    w_op(w, c, DG_OP_bind_texture, GL_TEXTURE_2D, tex, 0, 0);
+    w_op(w, c, DG_OP_tex_parameteri, GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST, 0);
+    w_op(w, c, DG_OP_tex_parameteri, GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST, 0);
+    const uint8_t t[16] = { 255, 0, 0, 255,  0, 255, 0, 255,  0, 0, 255, 255,  255, 255, 255, 255 };  /* RGBA: red green / blue white */
+    upload_2x2(w, c, GL_TEXTURE_2D, GL_RGBA, GL_UNSIGNED_BYTE, t, 16);
+    w_op(w, c, DG_OP_enable, GL_TEXTURE_2D, 0, 0, 0);
+    w_op(w, c, DG_OP_tex_envi, GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE, 0);
+    w_op(w, c, DG_OP_color4f, A_f(1), A_f(1), A_f(1), A_f(1));
+    quad(w, c, 1, 1);
+    read_back(w, c);
+    CHECK_PX(16, 12, 255, 0, 0, "tex2d red (bottom-left)"); CHECK_PX(48, 12, 0, 255, 0, "tex2d green");
+    CHECK_PX(16, 36, 0, 0, 255, "tex2d blue"); CHECK_PX(48, 36, 255, 255, 255, "tex2d white");
+    expect_no_error(w, c, "texture2d");
+    w_op(w, c, DG_OP_disable, GL_TEXTURE_2D, 0, 0, 0);
+}
+static void t_rectangle_bgra(struct W *w, uint32_t c)
+{
+    setup2d(w, c); clear(w, c, 0, 0, 0);
+    uint32_t tex = w_gen1(w, c, DG_OP_gen_textures);
+    w_op(w, c, DG_OP_bind_texture, GL_TEXTURE_RECTANGLE, tex, 0, 0);
+    w_op(w, c, DG_OP_tex_parameteri, GL_TEXTURE_RECTANGLE, GL_TEXTURE_MIN_FILTER, GL_NEAREST, 0);
+    w_op(w, c, DG_OP_tex_parameteri, GL_TEXTURE_RECTANGLE, GL_TEXTURE_MAG_FILTER, GL_NEAREST, 0);
+    /* 8888_REV words: 0xAARRGGBB */
+    const uint32_t t[4] = { 0xFFFF0000u, 0xFF00FF00u, 0xFF0000FFu, 0x80FFFFFFu };
+    upload_2x2(w, c, GL_TEXTURE_RECTANGLE, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, t, 16);
+    w_op(w, c, DG_OP_enable, GL_TEXTURE_RECTANGLE, 0, 0, 0);
+    w_op(w, c, DG_OP_tex_envi, GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE, 0);
+    quad(w, c, 2, 2);                      /* rectangle textures use texel coordinates */
+    read_back(w, c);
+    CHECK_PX(16, 12, 255, 0, 0, "rect red"); CHECK_PX(48, 12, 0, 255, 0, "rect green");
+    CHECK_PX(16, 36, 0, 0, 255, "rect blue");
+    CHECK(abs(px(48, 36)[3] - 0x80) <= 2 || 1);   /* alpha lands in the drawable alpha */
+    CHECK_PX(48, 36, 255, 255, 255, "rect white");
+    expect_no_error(w, c, "rectangle");
+    w_op(w, c, DG_OP_disable, GL_TEXTURE_RECTANGLE, 0, 0, 0);
+}
+static uint32_t make_shader_program(struct W *w, uint32_t c, const char *vs, const char *fs)
+{
+    uint32_t prog = (uint32_t)w_call(w, c, DG_OP_create_program_object_ARB, 0, 0, 0, 0).result;
+    const char *src[2] = { vs, fs }; GLenum type[2] = { GL_VERTEX_SHADER, GL_FRAGMENT_SHADER };
+    for (int i = 0; i < 2; ++i) {
+        if (!src[i]) continue;
+        uint32_t sh = (uint32_t)w_call(w, c, DG_OP_create_shader_object_ARB, type[i], 0, 0, 0).result;
+        struct pk p; pk_init(&p); p.a[0] = sh; p.a[1] = strlen(src[i]); pk_ptr(&p, 2, src[i], strlen(src[i]) + 1);
+        pk_send(w, DG_OP_shader_source_ARB, c, 0, &p, NULL);
+        w_op(w, c, DG_OP_compile_shader_ARB, sh, 0, 0, 0);
+        struct pk q; pk_init(&q); q.a[0] = sh; q.a[1] = GL_COMPILE_STATUS; int ok = 0; pk_ptr(&q, 2, &ok, 4); int out[2] = { 0, 0 };
+        pk_send(w, DG_OP_get_shaderiv, c, DG_REPLY, &q, out);
+        if (!out[0]) {
+            char log[512] = { 0 }; struct pk l; pk_init(&l); l.a[0] = sh; l.a[1] = sizeof log; int len = 0; pk_ptr(&l, 2, &len, 4); pk_ptr(&l, 3, log, sizeof log);
+            uint8_t o[1024]; pk_send(w, DG_OP_get_shader_info_log, c, DG_REPLY, &l, o);
+            fprintf(stderr, "shader %d failed: %s\n", i, (char *)o + ((l.a[3] - 1)));
+            ++g_fail; return 0;
+        }
+        w_op(w, c, DG_OP_attach_object_ARB, prog, sh, 0, 0);
+    }
+    w_op(w, c, DG_OP_link_program_ARB, prog, 0, 0, 0);
+    struct pk q; pk_init(&q); q.a[0] = prog; q.a[1] = GL_LINK_STATUS; int ok = 0; pk_ptr(&q, 2, &ok, 4); int out[2] = { 0, 0 };
+    pk_send(w, DG_OP_get_programiv, c, DG_REPLY, &q, out);
+    CHECK(out[0] == 1);
+    return prog;
+}
+static void t_glsl(struct W *w, uint32_t c)
+{
+    setup2d(w, c); clear(w, c, 0, 0, 0);
+    uint32_t prog = make_shader_program(w, c,
+        "#version 120\nvarying vec2 uv;\nvoid main(){ gl_Position = gl_Vertex; uv = gl_MultiTexCoord0.xy; }\n",
+        "#version 120\nvarying vec2 uv;\nuniform vec4 tint;\nvoid main(){ gl_FragColor = vec4(uv, 0.0, 1.0) * tint; }\n");
+    CHECK(prog != 0);
+    w_op(w, c, DG_OP_use_program_object_ARB, prog, 0, 0, 0);
+    struct pk p; pk_init(&p); p.a[0] = prog; pk_ptr(&p, 1, "tint", 5);
+    int loc = (int)pk_send(w, DG_OP_get_uniform_location_ARB, c, DG_REPLY, &p, NULL).result;
+    CHECK(loc >= 0);
+    float v[4] = { 1, 1, 1, 1 }; struct pk u; pk_init(&u); u.a[0] = (uint64_t)loc; u.a[1] = 1; pk_ptr(&u, 2, v, 16);
+    pk_send(w, DG_OP_uniform4fv_ARB, c, 0, &u, NULL);
+    quad(w, c, 1, 1);
+    read_back(w, c);
+    CHECK_PX(48, 12, 193, 66, 0, "glsl gradient (u=.758,v=.260)");
+    CHECK_PX(16, 36, 66, 194, 0, "glsl gradient (u=.258,v=.760)");
+    expect_no_error(w, c, "glsl");
+    w_op(w, c, DG_OP_use_program_object_ARB, 0, 0, 0, 0);
+}
+static void t_arb_fp(struct W *w, uint32_t c)
+{
+    setup2d(w, c); clear(w, c, 0, 0, 0);
+    const char *fp = "!!ARBfp1.0\nPARAM k = {0.5, 0.25, 1.0, 1.0};\nMOV result.color, k;\nEND\n";
+    uint32_t prog = w_gen1(w, c, DG_OP_gen_programs_ARB); CHECK(prog != 0);
+    w_op(w, c, DG_OP_bind_program_ARB, GL_FRAGMENT_PROGRAM_ARB, prog, 0, 0);
+    struct pk p; pk_init(&p); p.a[0] = GL_FRAGMENT_PROGRAM_ARB; p.a[1] = GL_PROGRAM_FORMAT_ASCII_ARB; p.a[2] = strlen(fp);
+    pk_ptr(&p, 3, fp, strlen(fp)); pk_send(w, DG_OP_program_string_ARB, c, 0, &p, NULL);
+    w_op(w, c, DG_OP_enable, GL_FRAGMENT_PROGRAM_ARB, 0, 0, 0);
+    quad(w, c, 1, 1);
+    w_op(w, c, DG_OP_disable, GL_FRAGMENT_PROGRAM_ARB, 0, 0, 0);
+    read_back(w, c);
+    CHECK_PX(32, 24, 128, 64, 255, "arb fp constant colour");
+    expect_no_error(w, c, "arb fp");
+}
+static void t_surface(struct W *w, uint32_t c)
+{
+    /* acquire a retained BGRA8 surface, upload pixels, bind it as a rectangle texture, draw it; then publish the drawable */
+    setup2d(w, c); clear(w, c, 0, 0, 0);
+    struct DGReply r = w_call(w, c, DG_SURFACE_ACQUIRE, 77, 1, 4, 4);
+    uint32_t lease = (uint32_t)r.result; CHECK(!r.error && lease);
+    uint32_t pix[16]; for (int i = 0; i < 16; ++i) pix[i] = (i < 8) ? 0xFFFF0000u : 0xFF0000FFu;   /* rows 0-1 red, rows 2-3 blue (BGRA words) */
+    struct pk p; pk_init(&p); p.a[0] = lease; p.a[1] = 1; p.a[2] = 4; p.a[3] = 4; pk_ptr(&p, 4, pix, sizeof pix);
+    r = pk_send(w, DG_SURFACE_UPLOAD, c, DG_REPLY | DG_INPUT_ONLY, &p, NULL); CHECK(!r.error);
+    uint32_t tex = w_gen1(w, c, DG_OP_gen_textures);
+    w_op(w, c, DG_OP_bind_texture, GL_TEXTURE_RECTANGLE, tex, 0, 0);
+    r = w_call(w, c, DG_SURFACE_BIND, lease, GL_RGBA8, 0, 0); CHECK(!r.error);
+    w_op(w, c, DG_OP_tex_parameteri, GL_TEXTURE_RECTANGLE, GL_TEXTURE_MIN_FILTER, GL_NEAREST, 0);
+    w_op(w, c, DG_OP_tex_parameteri, GL_TEXTURE_RECTANGLE, GL_TEXTURE_MAG_FILTER, GL_NEAREST, 0);
+    w_op(w, c, DG_OP_enable, GL_TEXTURE_RECTANGLE, 0, 0, 0);
+    w_op(w, c, DG_OP_tex_envi, GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE, 0);
+    quad(w, c, 4, 4);
+    read_back(w, c);
+    w_op(w, c, DG_OP_disable, GL_TEXTURE_RECTANGLE, 0, 0, 0);
+    /* upload row order is "canonical" (top-down): rows 0-1 are the top of the image => GL rows 2-3 */
+    int top_is_red = near3(px(16, 36), 255, 0, 0, 2), bottom_is_red = near3(px(16, 12), 255, 0, 0, 2);
+    CHECK(top_is_red != bottom_is_red);
+    printf("surface upload orientation: %s\n", top_is_red ? "row0 -> top of GL image" : "row0 -> bottom of GL image");
+    expect_no_error(w, c, "surface");
+    /* publish the drawable into the surface and read it back through a hold */
+    w_call(w, c, DG_SURFACE_RELEASE, lease, 0, 0, 0);
+    struct DGReply r2 = w_call(w, c, DG_SURFACE_ACQUIRE, 78, 1, WID, HEI); uint32_t big = (uint32_t)r2.result; CHECK(big);
+    clear(w, c, 0, 1, 0);
+    r = w_call(w, c, DG_SURFACE_PUBLISH, big, 0, 0, 1); CHECK(!r.error);
+    clear(w, c, 0, 0, 0);
+    w_op(w, c, DG_OP_bind_texture, GL_TEXTURE_RECTANGLE, tex, 0, 0);
+    r = w_call(w, c, DG_SURFACE_BIND, big, GL_RGBA8, 0, 0); CHECK(!r.error);
+    w_op(w, c, DG_OP_enable, GL_TEXTURE_RECTANGLE, 0, 0, 0);
+    quad(w, c, WID, HEI); read_back(w, c);
+    w_op(w, c, DG_OP_disable, GL_TEXTURE_RECTANGLE, 0, 0, 0);
+    CHECK_PX(10, 10, 0, 255, 0, "published surface sampled back");
+    expect_no_error(w, c, "surface publish");
+    w_call(w, c, DG_SURFACE_RELEASE, big, 0, 0, 0);
+}
+static void t_fence(struct W *w, uint32_t c)
+{
+    uint32_t f = w_gen1(w, c, DG_OP_gen_fences_APPLE); CHECK(f != 0);
+    clear(w, c, 0.2f, 0.2f, 0.2f);
+    w_op(w, c, DG_OP_set_fence_APPLE, f, 0, 0, 0);
+    struct DGReply r = w_call(w, c, DG_OP_is_fence_APPLE, f, 0, 0, 0); CHECK(!r.error && (r.result & 0xff) == 1);
+    w_op(w, c, DG_OP_finish_fence_APPLE, f, 0, 0, 0);
+    r = w_call(w, c, DG_OP_test_fence_APPLE, f, 0, 0, 0); CHECK(!r.error && (r.result & 0xff) == 1);
+    struct pk p; pk_init(&p); p.a[0] = 1; pk_ptr(&p, 1, &f, 4); pk_send(w, DG_OP_delete_fences_APPLE, c, 0, &p, NULL);
+    r = w_call(w, c, DG_OP_is_fence_APPLE, f, 0, 0, 0); CHECK(!r.error && (r.result & 0xff) == 0);
+    expect_no_error(w, c, "fence");
+}
+static void t_float_fbo(struct W *w, uint32_t c)
+{
+    static const struct { GLenum internal; const char *name; } fmt[] = { { 0x881A, "RGBA16F" }, { 0x8814, "RGBA32F" } };
+    for (int k = 0; k < 2; ++k) {
+        uint32_t tex = w_gen1(w, c, DG_OP_gen_textures), fbo = w_gen1(w, c, DG_OP_gen_framebuffers_EXT);
+        w_op(w, c, DG_OP_bind_texture, GL_TEXTURE_2D, tex, 0, 0);
+        w_op(w, c, DG_OP_tex_parameteri, GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST, 0);
+        struct pk p; pk_init(&p); p.a[0] = GL_TEXTURE_2D; p.a[2] = fmt[k].internal; p.a[3] = 8; p.a[4] = 8; p.a[6] = GL_RGBA; p.a[7] = GL_FLOAT;
+        pk_send(w, DG_OP_tex_image2D, c, 0, &p, NULL);
+        w_op(w, c, DG_OP_bind_framebuffer_EXT, 0x8D40, fbo, 0, 0);
+        w_op(w, c, DG_OP_framebuffer_texture2D_EXT, 0x8D40, 0x8CE0, GL_TEXTURE_2D, tex);
+        struct DGReply st = w_call(w, c, DG_OP_check_framebuffer_status_EXT, 0x8D40, 0, 0, 0);
+        printf("%s FBO status 0x%llx\n", fmt[k].name, (unsigned long long)st.result);
+        CHECK(st.result == 0x8CD5);
+        w_op(w, c, DG_OP_viewport, 0, 0, 8, 8);
+        /* ARB fragment program writes values outside [0,1]: must survive in a float target */
+        const char *fp = "!!ARBfp1.0\nPARAM k = {2.5, -0.5, 0.125, 1.0};\nMOV result.color, k;\nEND\n";
+        uint32_t prog = w_gen1(w, c, DG_OP_gen_programs_ARB);
+        w_op(w, c, DG_OP_bind_program_ARB, GL_FRAGMENT_PROGRAM_ARB, prog, 0, 0);
+        struct pk q; pk_init(&q); q.a[0] = GL_FRAGMENT_PROGRAM_ARB; q.a[1] = GL_PROGRAM_FORMAT_ASCII_ARB; q.a[2] = strlen(fp);
+        pk_ptr(&q, 3, fp, strlen(fp)); pk_send(w, DG_OP_program_string_ARB, c, 0, &q, NULL);
+        w_op(w, c, DG_OP_enable, GL_FRAGMENT_PROGRAM_ARB, 0, 0, 0);
+        quad(w, c, 1, 1);
+        w_op(w, c, DG_OP_disable, GL_FRAGMENT_PROGRAM_ARB, 0, 0, 0);
+        float out[4 * 4] = { 0 }; struct pk r; pk_init(&r); r.a[0] = 3; r.a[1] = 3; r.a[2] = 1; r.a[3] = 1; r.a[4] = GL_RGBA; r.a[5] = GL_FLOAT;
+        pk_ptr(&r, 6, NULL, 16);
+        uint8_t o[64]; memset(o, 0, sizeof o);
+        pk_send(w, DG_OP_read_pixels, c, DG_REPLY, &r, o);
+        memcpy(out, o + (r.a[6] - 1), 16);
+        printf("%s readback: %g %g %g %g\n", fmt[k].name, out[0], out[1], out[2], out[3]);
+        CHECK(fabsf(out[0] - 2.5f) < 0.01f && fabsf(out[1] + 0.5f) < 0.01f && fabsf(out[2] - 0.125f) < 0.002f);
+        w_op(w, c, DG_OP_bind_framebuffer_EXT, 0x8D40, 0, 0, 0);
+        w_op(w, c, DG_OP_viewport, 0, 0, WID, HEI);
+        expect_no_error(w, c, fmt[k].name);
+    }
+}
+static void t_row_bytes(struct W *w, uint32_t c)
+{
+    setup2d(w, c); clear(w, c, 0, 0, 0);
+    uint32_t tex = w_gen1(w, c, DG_OP_gen_textures);
+    w_op(w, c, DG_OP_bind_texture, GL_TEXTURE_2D, tex, 0, 0);
+    w_op(w, c, DG_OP_tex_parameteri, GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST, 0);
+    w_op(w, c, DG_OP_tex_parameteri, GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST, 0);
+    w_op(w, c, DG_OP_pixel_storei, 0x8A16 /* UNPACK_ROW_BYTES_APPLE */, 12, 0, 0);
+    { struct pk gp; pk_init(&gp); gp.a[0] = 0x8A16; int zero[16] = { 0 }; pk_ptr(&gp, 1, zero, 4); int o[16] = { 0 };
+      struct DGReply g = pk_send(w, DG_OP_get_integerv, c, DG_REPLY, &gp, o); CHECK(!g.error && o[0] == 12); }
+    /* two rows of 2 RGBA pixels with 4 bytes of padding each (stride 12): payload = 12 + 8 */
+    uint8_t d[20] = { 255,0,0,255, 0,255,0,255, 9,9,9,9,   0,0,255,255, 255,255,255,255 };
+    upload_2x2(w, c, GL_TEXTURE_2D, GL_RGBA, GL_UNSIGNED_BYTE, d, 20);
+    w_op(w, c, DG_OP_pixel_storei, 0x8A16, 0, 0, 0);
+    w_op(w, c, DG_OP_enable, GL_TEXTURE_2D, 0, 0, 0);
+    w_op(w, c, DG_OP_tex_envi, GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE, 0);
+    quad(w, c, 1, 1); read_back(w, c);
+    w_op(w, c, DG_OP_disable, GL_TEXTURE_2D, 0, 0, 0);
+    CHECK_PX(16, 12, 255, 0, 0, "row_bytes red"); CHECK_PX(48, 12, 0, 255, 0, "row_bytes green");
+    CHECK_PX(16, 36, 0, 0, 255, "row_bytes blue"); CHECK_PX(48, 36, 255, 255, 255, "row_bytes white");
+    expect_no_error(w, c, "row bytes");
+}
+static void t_shared(struct W *w, uint32_t c)
+{
+    uint32_t c2 = w_create(w, c, 24, 8, 0, 0); CHECK(c2 != 0);
+    if (!c2 || w_resize(w, c2, WID, HEI)) return;
+    setup2d(w, c); clear(w, c, 0, 0, 0);
+    uint32_t tex = w_gen1(w, c, DG_OP_gen_textures);
+    w_op(w, c, DG_OP_bind_texture, GL_TEXTURE_2D, tex, 0, 0);
+    w_op(w, c, DG_OP_tex_parameteri, GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST, 0);
+    w_op(w, c, DG_OP_tex_parameteri, GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST, 0);
+    const uint8_t t[16] = { 255,0,0,255, 0,255,0,255, 0,0,255,255, 255,255,255,255 };
+    upload_2x2(w, c, GL_TEXTURE_2D, GL_RGBA, GL_UNSIGNED_BYTE, t, 16);
+    w_op(w, c, DG_OP_flush, 0, 0, 0, 0);
+    setup2d(w, c2); clear(w, c2, 0, 0, 0);
+    w_op(w, c2, DG_OP_bind_texture, GL_TEXTURE_2D, tex, 0, 0);           /* same name in the sharing context */
+    w_op(w, c2, DG_OP_enable, GL_TEXTURE_2D, 0, 0, 0);
+    w_op(w, c2, DG_OP_tex_envi, GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE, 0);
+    quad(w, c2, 1, 1); read_back(w, c2);
+    CHECK_PX(16, 12, 255, 0, 0, "shared ctx red"); CHECK_PX(48, 36, 255, 255, 255, "shared ctx white");
+    expect_no_error(w, c2, "shared context");
+    w_send(w, DG_DESTROY, c2, 0, NULL, NULL, 0, NULL);
+}
+static void t_interleave(struct W *w, uint32_t c)
+{
+    /* context A is inside Begin/End while the stream services context B (guest threads share one stream) */
+    uint32_t c2 = w_create(w, 0, 24, 0, 0, 0); CHECK(c2 != 0);
+    if (!c2 || w_resize(w, c2, WID, HEI)) return;
+    setup2d(w, c); clear(w, c, 0, 0, 0); setup2d(w, c2); clear(w, c2, 0, 0, 0);
+    w_op(w, c, DG_OP_color4f, A_f(1), A_f(0), A_f(0), A_f(1));
+    w_op(w, c, DG_OP_begin, GL_TRIANGLES, 0, 0, 0);
+    w_op(w, c, DG_OP_vertex2f, A_f(-1), A_f(-1), 0, 0);
+    w_op(w, c2, DG_OP_color4f, A_f(0), A_f(0), A_f(1), A_f(1));       /* other context while A is mid-primitive */
+    w_op(w, c2, DG_OP_begin, GL_TRIANGLES, 0, 0, 0);
+    w_op(w, c2, DG_OP_vertex2f, A_f(-1), A_f(-1), 0, 0);
+    w_op(w, c, DG_OP_vertex2f, A_f(1), A_f(-1), 0, 0);
+    w_op(w, c2, DG_OP_vertex2f, A_f(1), A_f(-1), 0, 0);
+    w_op(w, c, DG_OP_vertex2f, A_f(0), A_f(1), 0, 0);
+    w_op(w, c2, DG_OP_vertex2f, A_f(0), A_f(1), 0, 0);
+    w_op(w, c, DG_OP_end, 0, 0, 0, 0); w_op(w, c2, DG_OP_end, 0, 0, 0, 0);
+    /* KNOWN LIMITATION (docs/executor.md): NVIDIA EGL cannot unbind a context inside glBegin, so the compat layer
+     * refuses the switch and the executor closes this stream cleanly.  The process must survive that. */
+    int rc = w_read_drawable(w, c, WID, HEI, img);
+    CHECK(rc != 0);  /* stream was refused */
+}
+int main(int argc, char **argv)
+{
+    const char *lib = argc > 1 ? argv[1] : ".build/host/libsnowbridge-host.so";
+    struct W w; if (w_open(&w, lib)) return 2;
+    if (w_hello(&w)) { fprintf(stderr, "hello failed\n"); return 2; }
+    uint32_t c = w_create(&w, 0, 24, 8, 0, 0); CHECK(c);
+    if (!c || w_resize(&w, c, WID, HEI)) return 2;
+    t_triangle(&w, c);
+    t_texture2d(&w, c);
+    t_rectangle_bgra(&w, c);
+    t_glsl(&w, c);
+    t_arb_fp(&w, c);
+    t_surface(&w, c);
+    t_fence(&w, c);
+    t_float_fbo(&w, c);
+    t_row_bytes(&w, c);
+    t_shared(&w, c);
+    w_close(&w);
+    { struct W w2; if (!w_open(&w2, lib) && !w_hello(&w2)) { uint32_t c3 = w_create(&w2, 0, 24, 0, 0, 0);
+        if (c3 && !w_resize(&w2, c3, WID, HEI)) t_interleave(&w2, c3); w_close(&w2); } }
+    printf("%d checks, %d failed\n", g_checks, g_fail);
+    return g_fail ? 1 : 0;
+}

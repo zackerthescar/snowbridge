@@ -15,6 +15,7 @@ struct sb_group {
     pthread_mutex_t lock;           /* guards `bindings`, `pending` */
     struct SBSurfaceBinding *bindings;   /* IOSurface textures of this group (cgl_iosurface.c) */
     int pending;                    /* some binding may be stale vs its surface */
+    struct sb_fence *fences; unsigned next_fence;    /* GL_APPLE_fence emulation (apple_emul.c) */
     EGLContext service;             /* lazily created context used to pull GPU data when no group context is current */
     pthread_mutex_t service_lock;
 };
@@ -28,6 +29,8 @@ struct sb_ctx {
     int gl_major, gl_minor;
     int row_bytes[2];               /* GL_UNPACK/PACK_ROW_BYTES_APPLE (pixelstore.c) */
     int client_storage;             /* GL_UNPACK_CLIENT_STORAGE_APPLE */
+    int in_begin;                   /* between glBegin and glEnd as seen through the hooks */
+    char version_string[160], glsl_string[32];   /* guest-visible GL_VERSION / GLSL version (apple_emul.c) */
     int destroyed;
     pthread_t bound_thread; int bound;
 };
@@ -43,6 +46,7 @@ struct sb_probe { int ok; int major, minor, is_core_only; char *extensions; /* s
     char vendor[128], renderer[256], version[128]; int gl4_core_ok; };
 const struct sb_probe *sb_gl_probe(void);
 int sb_probe_has_extension(const char *name);
+void sb_apple_group_released(struct sb_group *g);   /* apple_emul.c */
 /* IOSurface hooks (cgl_iosurface.c) */
 void sb_iosurface_group_released(struct sb_group *g);
 void sb_iosurface_context_current(struct sb_ctx *c);     /* after eglMakeCurrent: apply deferred uploads */

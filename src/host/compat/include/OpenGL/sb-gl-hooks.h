@@ -29,6 +29,9 @@ void sb_hook_glTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yo
 void sb_hook_glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, void *pixels); /* SB_EMULATE glReadPixels sb_hook_glReadPixels : GL_VERSION_1_1 */
 void sb_hook_glDrawPixels(GLsizei width, GLsizei height, GLenum format, GLenum type, const void *pixels); /* SB_EMULATE glDrawPixels sb_hook_glDrawPixels : GL_VERSION_1_1 */
 void sb_hook_glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, void *pixels); /* SB_EMULATE glGetTexImage sb_hook_glGetTexImage : GL_VERSION_1_1 */
+const GLubyte *sb_hook_glGetString(GLenum name); /* SB_EMULATE glGetString sb_hook_glGetString : GL_VERSION_1_1 */
+void sb_hook_glBegin(GLenum mode); /* SB_EMULATE glBegin sb_hook_glBegin : GL_VERSION_1_1 */
+void sb_hook_glEnd(void); /* SB_EMULATE glEnd sb_hook_glEnd : GL_VERSION_1_1 */
 #ifdef __cplusplus
 }
 #endif

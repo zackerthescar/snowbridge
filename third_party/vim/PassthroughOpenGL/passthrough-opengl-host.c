@@ -98,6 +98,9 @@ static int DGMachHostTransfer(void *buffer,size_t bytes,int writing)
 #define DG_MEMORY_HOST_TRANSFER DGMachHostTransfer
 #endif
 #include "passthrough-opengl-wire.h"
+#ifdef __linux__
+#include "snowbridge-policy.h" /* SnowBridge capability audit */
+#endif
 #ifdef SNOWBRIDGE_NO_OPENCL
 #include "snowbridge-no-opencl.h" /* SnowBridge: OpenCL executor not built; HELLO is refused via the protocol */
 #else
@@ -2402,6 +2405,7 @@ static int DGInterpretCommand(struct DGInterpreter *s,int fd,struct DGMessage *m
                 reply.result|=DG_CAP_BUFFER_MAPPING;
             if(dg_core_api.divisor && dg_core_api.arrays_instanced && dg_core_api.elements_instanced)
                 reply.result|=DG_CAP_INSTANCED_ARRAYS;
+            SBPolicyMaskCaps(&reply.result); /* SnowBridge: capability audit, src/host/compat/policy.c */
             if(m->args[5]==DG_HELLO_FEATURES_MAGIC){
                 struct DGHelloFeatures features={DG_HELLO_FEATURES_MAGIC,
                     DG_FEATURE_IOSURFACE_OUTPUT_READ|DG_FEATURE_CORE_COMMON_STATE|DG_FEATURE_IOSURFACE_RED8|
@@ -2562,6 +2566,7 @@ static int DGInterpretCommand(struct DGInterpreter *s,int fd,struct DGMessage *m
                 if((features.features&(DG_FEATURE_BASE_VERTEX|DG_FEATURE_MULTI_DRAW))==
                    (DG_FEATURE_BASE_VERTEX|DG_FEATURE_MULTI_DRAW))
                     features.features2|=DG_FEATURE2_APPLE_ARRAYS;
+                SBPolicyMaskFeatures(&features.features,&features.features2,&features.features3);
                 if(features.features2&DG_FEATURE2_CORE_EXTENSIONS)
                     s->core_extension_candidates=DGHostCoreExtensionCandidates(features.features,features.features2);
                 memcpy((void *)layout,&features,sizeof(features));
@@ -3097,6 +3102,13 @@ static int DGInterpret(struct DGInterpreter *s,int fd,struct DGMessage *m)
 static void DGInterpreterDestroy(struct DGInterpreter *s)
 {
     struct DGHostContext *contexts=s->contexts;
+#ifdef __linux__
+    /* SnowBridge: never unbind a context in the middle of glBegin/glEnd. macOS CGL tolerates it, NVIDIA's EGL does
+     * not (later eglDestroyContext crashes in libnvidia-eglcore). Close our own open primitive first. */
+    {CGLContextObj current=CGLGetCurrentContext();
+     for(unsigned i=1;current && i<s->next;++i)
+        if(contexts[i].cgl==current && contexts[i].inside_begin){glEnd();contexts[i].inside_begin=0;}}
+#endif
     CGLSetCurrentContext(NULL);
     for(unsigned i=1;i<s->next;++i)if(contexts[i].cgl){
         CGLSetCurrentContext(contexts[i].cgl);

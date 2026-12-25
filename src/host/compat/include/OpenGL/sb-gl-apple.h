@@ -29,6 +29,14 @@ GLboolean sb_emul_glIsVertexArrayAPPLE(GLuint array);       /* SB_EMULATE glIsVe
 void sb_emul_glFlushMappedBufferRangeAPPLE(GLenum target, GLintptr offset, GLsizeiptr size); /* SB_EMULATE glFlushMappedBufferRangeAPPLE sb_emul_glFlushMappedBufferRangeAPPLE : GL_VERSION_3_0, GL_ARB_map_buffer_range */
 void sb_emul_glFlushRenderAPPLE(void);                      /* SB_EMULATE glFlushRenderAPPLE sb_emul_glFlushRenderAPPLE : GL_VERSION_1_1 */
 void sb_emul_glFinishRenderAPPLE(void);                     /* SB_EMULATE glFinishRenderAPPLE sb_emul_glFinishRenderAPPLE : GL_VERSION_1_1 */
+void sb_emul_glGenFencesAPPLE(GLsizei n, GLuint *fences); /* SB_EMULATE glGenFencesAPPLE sb_emul_glGenFencesAPPLE : GL_VERSION_3_2, GL_ARB_sync */
+void sb_emul_glDeleteFencesAPPLE(GLsizei n, const GLuint *fences); /* SB_EMULATE glDeleteFencesAPPLE sb_emul_glDeleteFencesAPPLE : GL_VERSION_3_2, GL_ARB_sync */
+void sb_emul_glSetFenceAPPLE(GLuint fence); /* SB_EMULATE glSetFenceAPPLE sb_emul_glSetFenceAPPLE : GL_VERSION_3_2, GL_ARB_sync */
+GLboolean sb_emul_glIsFenceAPPLE(GLuint fence); /* SB_EMULATE glIsFenceAPPLE sb_emul_glIsFenceAPPLE : GL_VERSION_3_2, GL_ARB_sync */
+GLboolean sb_emul_glTestFenceAPPLE(GLuint fence); /* SB_EMULATE glTestFenceAPPLE sb_emul_glTestFenceAPPLE : GL_VERSION_3_2, GL_ARB_sync */
+void sb_emul_glFinishFenceAPPLE(GLuint fence); /* SB_EMULATE glFinishFenceAPPLE sb_emul_glFinishFenceAPPLE : GL_VERSION_3_2, GL_ARB_sync */
+GLboolean sb_emul_glTestObjectAPPLE(GLenum object, GLuint name); /* SB_EMULATE glTestObjectAPPLE sb_emul_glTestObjectAPPLE : GL_VERSION_3_2, GL_ARB_sync */
+void sb_emul_glFinishObjectAPPLE(GLenum object, GLint name); /* SB_EMULATE glFinishObjectAPPLE sb_emul_glFinishObjectAPPLE : GL_VERSION_3_2, GL_ARB_sync */
 #ifdef __cplusplus
 }
 #endif

@@ -301,14 +301,20 @@ CGLError CGLDescribeRenderer(CGLRendererInfoObj r, GLint i, CGLRendererProperty 
 
 /* ------------------------------------------------------------------ contexts */
 static __thread struct sb_ctx *tls_current;
+static int live_contexts;
+/* Diagnostics for tests: number of CGL contexts that have been created and not finally released. */
+int SBCGLLiveContexts(void) { return __atomic_load_n(&live_contexts, __ATOMIC_ACQUIRE); }
 
 static void ctx_free(struct sb_ctx *c)
 {
+    SB_LOG("ctx_free %p (egl %p, group %p refs %d)\n", (void *)c, (void *)c->egl, (void *)c->group, c->group ? c->group->refs : 0);
+    __atomic_sub_fetch(&live_contexts, 1, __ATOMIC_ACQ_REL);
     EGLDisplay d = sb_egl_display();
     if (c->egl != EGL_NO_CONTEXT) { bind_api(); eglDestroyContext(d, c->egl); }
     struct sb_group *g = c->group;
     if (g && __atomic_sub_fetch(&g->refs, 1, __ATOMIC_ACQ_REL) == 0) {
         sb_iosurface_group_released(g);
+        sb_apple_group_released(g);
         if (g->service != EGL_NO_CONTEXT) eglDestroyContext(d, g->service);
         pthread_mutex_destroy(&g->lock); pthread_mutex_destroy(&g->service_lock); free(g);
     }
@@ -334,7 +340,9 @@ CGLError CGLCreateContext(CGLPixelFormatObj pix, CGLContextObj share, CGLContext
         pthread_mutex_init(&c->group->lock, NULL); pthread_mutex_init(&c->group->service_lock, NULL);
         c->group->service = EGL_NO_CONTEXT;
     }
+    SB_LOG("ctx_create %p egl %p group %p share %p\n", (void *)c, (void *)c->egl, (void *)c->group, (void *)sh);
     c->pub.impl = c;
+    __atomic_add_fetch(&live_contexts, 1, __ATOMIC_ACQ_REL);
     *out = &c->pub;
     return kCGLNoError;
 }
@@ -370,6 +378,11 @@ CGLError CGLSetCurrentContext(CGLContextObj ctx)
 {
     struct sb_ctx *c = ctx ? SB_CTX(ctx) : NULL;
     if (c == tls_current) return kCGLNoError;
+    if (tls_current && tls_current->in_begin) {
+        /* Leaving a context inside glBegin/glEnd breaks NVIDIA's EGL; refuse instead of corrupting the driver. */
+        fprintf(stderr, "snowbridge-gl: refusing to switch GL contexts inside glBegin/glEnd (guest interleaves two contexts on one stream)\n");
+        return kCGLBadState;
+    }
     bind_api();
     EGLDisplay d = sb_egl_display();
     if (!eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, c ? c->egl : EGL_NO_CONTEXT)) {

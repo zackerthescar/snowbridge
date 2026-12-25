@@ -1,0 +1,94 @@
+# Executor (host GL) — src/host, third_party/vim/PassthroughOpenGL
+
+`scripts/build-host.sh` builds `.build/host/libsnowbridge-host.so` (ASan/UBSan: `SANITIZE=asan` -> `.build/host-asan/`).
+It compiles VIM's unmodified executor translation unit (`passthrough-opengl-host.c` + everything it `#include`s) for
+Linux x86_64 against a compat layer (`src/host/compat`) that supplies the macOS APIs the executor was written against.
+Exports: `VIMPassthroughOpenGLInprocessGetAPI` (ABI 2). `VIMPassthroughOpenGLBackingNotifyGetAPI` is not provided (its
+code path `VIM_BACKING_ASYNC_EXPERIMENT` is a research mode that needs the zero-copy RAM mapping, see below).
+
+Run the tests: `tests/host-gl/run.sh` (env `TESTS="basic render strings threads"`, `LIB=...` for another build,
+`SNOWBRIDGE_GL_DEVICE=mesa`). They speak the real wire (HELLO/CREATE/RESIZE/ops/READ_DRAWABLE/surface ops) through the
+in-process API and compare pixels. NVIDIA: all pass; Mesa radeonsi: all pass; ASan+UBSan(+LSan) on Mesa: clean
+(NVIDIA's EGL does not run under ASan).
+
+## Environment
+| variable | meaning |
+|---|---|
+| `SNOWBRIDGE_GL_DEVICE` | `nvidia`, `mesa`/`amd`, `software` (llvmpipe), device index, or `/dev/dri/renderDNNN`. Default: first initialisable hardware EGL device. An explicit choice is never silently replaced. |
+| `SNOWBRIDGE_GL_DEBUG=1` | compat-layer log lines (`snowbridge-gl: ...`): device, IOSurface pulls, context lifecycle |
+| `SNOWBRIDGE_GL_UNMASK=1` | disable the capability mask below (bring-up experiments only) |
+| `SNOWBRIDGE_OPENCL=0` (build) | build without the OpenCL executor |
+| `VIM_PASSTHROUGH_OPENGL_*` | VIM's own diagnostics switches (unchanged) |
+
+## Compat layer (src/host/compat)
+* `cgl_egl.c` — CGL on EGL: one EGLDisplay on a chosen EGL device (EGL_EXT_platform_device), surfaceless contexts, EGL share
+  groups = CGL share groups, one current context per thread. Legacy profile = desktop **compatibility** profile (highest the
+  driver gives), 3_2_Core -> core 3.2+, GL4_Core -> core 4.1+. One virtual screen (the real GPU; no fake software renderer).
+  Renderer IDs: NVIDIA 0x22400, Mesa 0x21C00, software 0x20400; VRAM size only if the kernel reports it (never invented).
+  `SBCGLShareGroupGetEGL` / `SnowBridgeCLResolveGLShareGroup` give OpenCL the EGLDisplay/EGLContext of a share group.
+* `cgl_iosurface.c`, `iosurface.c` — IOSurface = refcounted mmap block (stride aligned to 64 B like Apple), bound to
+  `GL_TEXTURE_RECTANGLE` by `CGLTexImageIOSurface2D` with **explicit coherence** (see the header comment of
+  cgl_iosurface.c): Lock pulls GPU-newer data into memory (glGetTexImage of the writer texture, compared first), Unlock after
+  write refreshes bound textures (immediately if a context of their group is current, else at next make-current /
+  glBindTexture / FBO attach). The "GPU writer" mark is set when a bound texture is attached to an FBO or written with
+  Tex(Sub)Image/CopyTexSubImage and stays set (sticky) so every Lock re-reads it. Designed so the memory block can later
+  become a dmabuf/EXT_memory_object import.
+* `glproc.c` + generated `glproc-table.c`/`sb-glproc.h` (`src/host/gen-glproc.py`): the executor probes GL features with
+  `dlsym(RTLD_DEFAULT,"glFoo")` (857 sites in the generated dispatcher, NULL => GL_INVALID_OPERATION). Under libglvnd every
+  name resolves, so `dlsym` is macro-redirected to `sb_dlsym`, which answers from the host driver's real version/extension list
+  (a probe context) using the declaring `#ifndef GL_xxx` block of glext.h for each function. Extension entry points are called
+  through `eglGetProcAddress` pointers; APPLE-only functions are emulated (below) or reported unavailable.
+* `pixelstore.c` — `GL_PACK/UNPACK_ROW_BYTES_APPLE` and `GL_UNPACK_CLIENT_STORAGE_APPLE` are emulated per CGL context
+  (set/get hooks) and translated to ROW_LENGTH/ALIGNMENT around every pixel transfer (Tex*Image1/2/3D, ReadPixels, DrawPixels,
+  GetTexImage). A row stride that is not a multiple of the element size is refused with GL_INVALID_OPERATION.
+* `apple_emul.c` — GL_APPLE_vertex_array_object (-> ARB VAO), GL_APPLE_flush_buffer_range's FlushMappedBufferRangeAPPLE,
+  GL_APPLE_flush_render (Flush/FinishRenderAPPLE), GL_APPLE_fence (-> ARB_sync, per share group name table),
+  Test/FinishObjectAPPLE; guest-visible `GL_VERSION`/`GLSL` strings (see below); Begin/End bracket tracking.
+* `cf.c`, `dispatch.c`, `snowbridge-*.h` — CoreFoundation subset, serial dispatch queues, stubs for the compiled-out pieces.
+
+### Compiled out (and what the protocol says instead)
+| piece | result |
+|---|---|
+| Mach executor / Mach streams | not built; only the in-process ABI exists |
+| VRAM / RAM shared-memory drawables (`vim-vram-memory.h`, Mach ports) | `DGVRAMAvailable()==0` => `DG_CAP_VRAM_*`, `RAM_DRAWABLES`, scoped/prepared/backing-* bits are **not** advertised; guests use the bounded stream/scatter path (phase 2: memfd import) |
+| display agent presenter (`direct-display-sender-host.c`) | no endpoint => `DG_CAP_SURFACE_PRESENT_VERSION` not advertised |
+| VideoToolbox bridge | `VIM_VIDEO_HELLO` closes the stream; `DG_FEATURE3_VIDEO_IOSURFACE` masked |
+| OpenCL | built in (links the ICD loader); `VIM_CL_HELLO` is served by src/host/cl |
+
+## Guest-visible strings
+`GL_VENDOR`/`GL_RENDERER` are the host's (the guest frontend relabels them as the period Intel GPU). `GL_VERSION` is the
+profile's API level, not the host's: Legacy `2.1 <host driver suffix>`, 3_2_Core `3.2 ...`, GL4_Core `4.1 ...` (never above
+what the host context has); `GL_SHADING_LANGUAGE_VERSION` 1.20 / 1.50 / 4.10. Extensions: the executor's own filter against
+the host's real extension string, plus emulations only where the capability bit is advertised.
+
+## HELLO capability audit
+The executor derives most `features*` bits from `dlsym` probes (=> host driver truth, see above). `policy.c` additionally
+removes bits whose Apple-specific path is not implemented/verified on Linux:
+
+| bit | state | evidence / reason |
+|---|---|---|
+| `DG_CAP_APPLE_VIDEO_TEXTURES` | **masked** | ycbcr_422 / client_storage / texture_range not emulated yet (guest would never see GL_APPLE_ycbcr_422) |
+| `DG_FEATURE_IOSURFACE_PACKED_422` | **masked** | packed 4:2:2 IOSurfaces need ycbcr sampling |
+| `DG_FEATURE2_APPLE_ARRAYS` | **masked** | would advertise GL_APPLE_vertex_array_range/element_array; no host equivalent wired |
+| `DG_FEATURE3_VIDEO_IOSURFACE` | **masked** | VideoToolbox is macOS-only |
+| `DG_FEATURE3_CL_SHAREGROUP` | masked only when built without OpenCL | |
+| `OBJECT_PURGEABLE`, `APPLE_EVALUATORS`, `POINT_SIZE_ARRAY`, `LEGACY_SAMPLE_PASS`, `VERTEX_BLEND` | derived: absent | probes fail (no host driver provides APPLE_object_purgeable, APPLE_vertex_point_size, SamplePass, ARB_vertex_blend) |
+| `LEGACY_COMBINERS` | derived: NVIDIA present / Mesa absent | NV_register_combiners really exists on NVIDIA compat contexts |
+| surface/IOSurface/drawable protocol bits (RETAINED_SURFACES ... SEALED_REGIONS, IOSURFACE_TEXTURE/FLOAT/ROWS/L8/LA8, TYPED_SURFACES) | advertised | tests/host-gl/render.c: acquire/upload/bind/publish round trip, RGBA16F/32F FBO with ARB fp |
+| ARB_PROGRAMS | advertised | ARB fp test (constant colour; float target) |
+| core/GL4 profile | advertised when the device gives a core 4.1 context | `gl4_core_ok` from the probe |
+
+Add a wire test before removing an entry from the mask.
+
+## Known limitations
+* **Two contexts interleaved inside glBegin on one stream**: NVIDIA's EGL corrupts the driver when a context is unbound inside
+  glBegin/glEnd (macOS tolerates it). The compat layer tracks the bracket and *refuses* the switch (stream closes cleanly,
+  message `refusing to switch GL contexts inside glBegin/glEnd`) instead of crashing. The executor's own stream teardown
+  closes an open primitive first (patch in `DGInterpreterDestroy`).
+* IOSurface sampling coherence is by explicit sync points (bind/attach/lock/make-current), not hardware aliasing: a texture
+  that keeps sampling an IOSurface while another context writes it sees the update at its next glBindTexture.
+* Only single-plane IOSurfaces; no zero-copy guest RAM/VRAM yet.
+
+## Edits to third_party/vim (all `#ifdef __linux__`/`SNOWBRIDGE`)
+`passthrough-opengl-host.c` (OpenCL/Video stub switches, policy hook calls in HELLO, teardown Begin fix),
+`direct-vram-drawable-host.c` (Linux vram-memory shim), `passthrough-opengl-surfaces-host.c` (display-sender stub).
