@@ -40,6 +40,7 @@ void sb_hook_glGetTexParameteriv(GLenum target, GLenum pname, GLint *params); /*
 void sb_hook_glGetTexParameterfv(GLenum target, GLenum pname, GLfloat *params); /* SB_EMULATE glGetTexParameterfv sb_hook_glGetTexParameterfv : GL_VERSION_1_1 */
 void sb_emul_glTextureRangeAPPLE(GLenum target, GLsizei length, const void *pointer); /* SB_EMULATE glTextureRangeAPPLE sb_emul_glTextureRangeAPPLE : GL_VERSION_1_1 */
 void sb_emul_glGetTexParameterPointervAPPLE(GLenum target, GLenum pname, void **params); /* SB_EMULATE glGetTexParameterPointervAPPLE sb_emul_glGetTexParameterPointervAPPLE : GL_VERSION_1_1 */
+void sb_hook_glHint(GLenum target, GLenum mode); /* SB_EMULATE glHint sb_hook_glHint : GL_VERSION_1_1 */
 #ifdef __cplusplus
 }
 #endif

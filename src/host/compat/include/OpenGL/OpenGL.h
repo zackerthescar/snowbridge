@@ -97,6 +97,8 @@ const char *CGLErrorString(CGLError error);
 /* SnowBridge extensions (not Apple API). */
 /* Native handles of a share group, for cl_khr_gl_sharing: EGLDisplay / EGLContext of the
  * group's canonical (first-created) context. Returns 0 on success. */
+/* 1 while the current context is between glBegin and glEnd (see cgl_egl.c CGLSetCurrentContext) */
+int SBCGLCurrentContextInBegin(void);
 int SBCGLShareGroupGetEGL(CGLShareGroupObj group, void **egl_display, void **egl_context);
 #ifdef __cplusplus
 }

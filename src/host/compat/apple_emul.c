@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#include <stdio.h>
 
 /* GL_APPLE_vertex_array_object == GL_ARB_vertex_array_object (names, bind-creates, state set). */
 void sb_emul_glBindVertexArrayAPPLE(GLuint a) { glBindVertexArray(a); }
@@ -31,7 +32,8 @@ static struct sb_fence *fence_find(struct sb_group *g, GLuint name)
     for (struct sb_fence *f = g->fences; f && f->name; ++f) if (f->name == name) return f;   /* NULL-name terminated */
     return NULL;
 }
-void sb_apple_group_released(struct sb_group *g) { free(g->fences); g->fences = NULL; }
+static void obj_pending_forget(struct sb_group *g);
+void sb_apple_group_released(struct sb_group *g) { free(g->fences); g->fences = NULL; obj_pending_forget(g); }
 void sb_emul_glGenFencesAPPLE(GLsizei n, GLuint *names)
 {
     struct sb_group *g = cur_group(); if (!g) return;
@@ -88,12 +90,36 @@ static GLboolean fence_wait(GLuint name, GLuint64 timeout)
 GLboolean sb_emul_glTestFenceAPPLE(GLuint name) { return fence_wait(name, 0); }
 void sb_emul_glFinishFenceAPPLE(GLuint name) { fence_wait(name, ~(GLuint64)0 >> 1); }
 #define SB_GL_FENCE_APPLE 0x8A0B
+/* TestObject for non-fence objects: true once all commands issued before the *first* poll have completed. A fresh fence per
+ * poll would never be signalled by the time it is tested (poll interval < GPU latency): a guest polling until TRUE would spin
+ * forever.  So one pending sync per (object,name) is kept until it signals. */
+#define SB_OBJ_SLOTS 16
+static struct { struct sb_group *g; GLenum object; GLuint name; GLsync sync; } sb_obj_pending[SB_OBJ_SLOTS];
+static pthread_mutex_t sb_obj_lock = PTHREAD_MUTEX_INITIALIZER;
 GLboolean sb_emul_glTestObjectAPPLE(GLenum object, GLuint name)
 {
     if (object == SB_GL_FENCE_APPLE) return fence_wait(name, 0);
-    GLsync s = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);   /* other object kinds: complete when prior commands are */
-    GLenum r = glClientWaitSync(s, GL_SYNC_FLUSH_COMMANDS_BIT, 0); glDeleteSync(s);
-    return r == GL_ALREADY_SIGNALED || r == GL_CONDITION_SATISFIED;
+    struct sb_group *g = cur_group(); if (!g) return GL_TRUE;
+    pthread_mutex_lock(&sb_obj_lock);
+    int slot = -1, free_slot = -1;
+    for (int i = 0; i < SB_OBJ_SLOTS; ++i) {
+        if (sb_obj_pending[i].sync && sb_obj_pending[i].g == g && sb_obj_pending[i].object == object && sb_obj_pending[i].name == name) { slot = i; break; }
+        if (!sb_obj_pending[i].sync && free_slot < 0) free_slot = i;
+    }
+    GLboolean done;
+    if (slot < 0) {
+        GLsync s = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        GLenum r = glClientWaitSync(s, GL_SYNC_FLUSH_COMMANDS_BIT, 0);
+        done = r == GL_ALREADY_SIGNALED || r == GL_CONDITION_SATISFIED;
+        if (done || free_slot < 0) glDeleteSync(s);            /* (no slot: degrade to the old per-call fence) */
+        else sb_obj_pending[free_slot] = (typeof(sb_obj_pending[0])){ g, object, name, s };
+    } else {
+        GLenum r = glClientWaitSync(sb_obj_pending[slot].sync, 0, 0);
+        done = r == GL_ALREADY_SIGNALED || r == GL_CONDITION_SATISFIED;
+        if (done) { glDeleteSync(sb_obj_pending[slot].sync); sb_obj_pending[slot].sync = 0; }
+    }
+    pthread_mutex_unlock(&sb_obj_lock);
+    return done;
 }
 void sb_emul_glFinishObjectAPPLE(GLenum object, GLint name)
 {
@@ -120,7 +146,7 @@ const GLubyte *sb_hook_glGetString(GLenum name)
          * texture_range (hint state), vertex_array_object (ARB VAO). */
         if (c->profile != kCGLOGLPVersion_Legacy) return real;
         if (!c->extension_string) {
-            static const char extra[] = " GL_APPLE_ycbcr_422 GL_APPLE_client_storage GL_APPLE_texture_range GL_APPLE_vertex_array_object";
+            static const char extra[] = " GL_APPLE_ycbcr_422 GL_APPLE_client_storage GL_APPLE_texture_range GL_APPLE_vertex_array_object GL_APPLE_transform_hint";
             size_t n = strlen((const char *)real);
             c->extension_string = malloc(n + sizeof extra);
             if (!c->extension_string) return real;
@@ -159,3 +185,10 @@ void sb_hook_glBegin(GLenum mode)
 { glBegin(mode); CGLContextObj c = CGLGetCurrentContext(); if (c) SB_CTX(c)->in_begin = 1; }
 void sb_hook_glEnd(void)
 { glEnd(); CGLContextObj c = CGLGetCurrentContext(); if (c) SB_CTX(c)->in_begin = 0; }
+
+static void obj_pending_forget(struct sb_group *g)
+{
+    pthread_mutex_lock(&sb_obj_lock);
+    for (int i = 0; i < SB_OBJ_SLOTS; ++i) if (sb_obj_pending[i].g == g) sb_obj_pending[i].sync = 0;   /* syncs die with the share group */
+    pthread_mutex_unlock(&sb_obj_lock);
+}

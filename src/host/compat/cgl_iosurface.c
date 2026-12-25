@@ -142,6 +142,12 @@ static int with_group_context(struct sb_group *g, int (*fn)(void *), void *arg)
 }
 
 struct op { struct SBSurfaceBinding *b; int what; unsigned char *tmp; int changed; };
+#include <time.h>
+static double sb_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec * 1e-6; }
+/* cumulative cost of GPU->memory pulls, for tests/host-gl/bench.c */
+static double g_pull_ms, g_pull_download_ms, g_pull_gl_ms; static unsigned long g_pulls, g_pull_bytes;
+void SBIOSurfaceStats(double *pull_ms, double *download_ms, unsigned long *pulls, unsigned long *bytes)
+{ *pull_ms = g_pull_gl_ms; *download_ms = g_pull_download_ms; *pulls = g_pulls; *bytes = g_pull_bytes; }
 enum { OP_REFRESH = 1, OP_PULL = 2 };
 static int op_run(void *p)
 {
@@ -154,9 +160,13 @@ static int op_run(void *p)
         rc = upload_locked(b, 0);
     } else {
         size_t bytes = s->bpr * s->height;
+        double t0 = sb_now();
         unsigned char *tmp = malloc(bytes); if (!tmp) { pix_restore(&st); return -1; }
         memcpy(tmp, s->base, bytes);                   /* current memory: rows beyond the texture width keep their content */
+        double t1 = sb_now();
         rc = download(b, tmp);
+        g_pull_gl_ms += sb_now() - t1;
+        g_pull_download_ms += sb_now() - t0; ++g_pulls; g_pull_bytes += bytes;
         if (!rc) {
             /* compare only the bytes the texture covers */
             size_t tight = (size_t)b->width * b->bpp;
@@ -290,9 +300,10 @@ static struct SBSurfaceBinding *current_binding(GLuint tex)
     pthread_mutex_lock(&g->lock); struct SBSurfaceBinding *b = find_binding(g, tex); pthread_mutex_unlock(&g->lock);
     return b;
 }
+static int coherence_off(void) { static int v = -1; if (v < 0) { const char *e = getenv("SNOWBRIDGE_GL_COHERENCE"); v = e && !strcmp(e, "0"); } return v; }
 static void refresh_if_stale(struct SBSurfaceBinding *b)
 {
-    if (!b) return;
+    if (!b || coherence_off()) return;
     struct __IOSurface *s = b->surface;
     if (b->seen_seq >= s->seq) return;
     if (s->gpu_writer && s->gpu_writer != b) sb_iosurface_before_lock(s);   /* writer's newer data -> memory */
@@ -302,7 +313,7 @@ static void refresh_if_stale(struct SBSurfaceBinding *b)
 }
 static void mark_writer(struct SBSurfaceBinding *b)
 {
-    if (!b || b->ycbcr) return;           /* a converted YCbCr texture is read-only */
+    if (!b || b->ycbcr || coherence_off()) return;           /* a converted YCbCr texture is read-only */
     struct __IOSurface *s = b->surface;
     if (b->seen_seq < s->seq) refresh_if_stale(b);
     SB_LOG("IOSurface %u: texture %u is now the GPU writer\n", s->id, b->texture);
@@ -355,8 +366,22 @@ void sb_hook_glCopyTexSubImage2D(GLenum target, GLint level, GLint xo, GLint yo,
     glCopyTexSubImage2D(target, level, xo, yo, x, y, w, h);
     if (target == GL_TEXTURE_RECTANGLE) mark_writer(bound_rect_binding());
 }
+/* Apple's GL creates the texture object when a name that was only glGenTextures'ed is attached to an FBO; desktop GL
+ * (NVIDIA: strictly) raises GL_INVALID_OPERATION because a generated name is not yet an object.  Core Image attaches such names
+ * (the failed attachment makes its blur pass render nothing).  Create the object with the target the attachment implies. */
+static void ensure_texture_object(GLenum textarget, GLuint texture)
+{
+    if (!texture || glIsTexture(texture)) return;
+    GLenum bind_target = textarget == GL_TEXTURE_RECTANGLE ? GL_TEXTURE_RECTANGLE : textarget == GL_TEXTURE_2D ? GL_TEXTURE_2D :
+        (textarget >= GL_TEXTURE_CUBE_MAP_POSITIVE_X && textarget <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z) ? GL_TEXTURE_CUBE_MAP : 0;
+    GLenum be = bind_target == GL_TEXTURE_RECTANGLE ? GL_TEXTURE_BINDING_RECTANGLE : bind_target == GL_TEXTURE_2D ? GL_TEXTURE_BINDING_2D : GL_TEXTURE_BINDING_CUBE_MAP;
+    if (!bind_target) return;
+    GLint prev = 0; glGetIntegerv(be, &prev);
+    glBindTexture(bind_target, texture); glBindTexture(bind_target, (GLuint)prev);
+}
 static void attach_hook(GLenum textarget, GLuint texture)
 {
+    ensure_texture_object(textarget, texture);
     if (texture && textarget == GL_TEXTURE_RECTANGLE) mark_writer(current_binding(texture));
 }
 void sb_hook_glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level)
@@ -367,4 +392,9 @@ void sb_hook_glFramebufferTexture2DEXT(GLenum target, GLenum attachment, GLenum 
     attach_hook(textarget, texture);
     if (sb_glp_glFramebufferTexture2DEXT) ((void (*)(GLenum, GLenum, GLenum, GLuint, GLint))sb_glp_glFramebufferTexture2DEXT)(target, attachment, textarget, texture, level);
     else glFramebufferTexture2D(target, attachment, textarget, texture, level);
+    if (sb_debug_enabled()) {
+        GLenum e = glGetError();
+        if (e) { GLint fb = 0, r = 0, t2 = 0; glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fb); glGetIntegerv(GL_TEXTURE_BINDING_RECTANGLE, &r); glGetIntegerv(GL_TEXTURE_BINDING_2D, &t2);
+            fprintf(stderr, "snowbridge-gl: FramebufferTexture2D(0x%x,0x%x,0x%x,tex=%u,level=%d) -> error 0x%x; fbo=%d isTexture=%d rect-bound=%d 2d-bound=%d\n", target, attachment, textarget, texture, level, e, fb, glIsTexture(texture), r, t2); glGetError(); }
+    }
 }

@@ -208,6 +208,12 @@ static ssize_t DGInlineWritev(void *opaque,const struct iovec *v,int count)
 #endif
     int failed=s->dead || s->cancelled;
     CGLContextObj previous=CGLGetCurrentContext();
+#ifdef __linux__
+    /* SnowBridge: a context left current by this stream's previous batch (open primitive) is ours, not a foreign
+     * binding to restore - it may be destroyed in this very batch. */
+    for(unsigned i=1;previous && i<s->interpreter->next;++i)
+        if(previous==s->interpreter->contexts[i].cgl){previous=NULL;break;}
+#endif
     struct DGInlineStream *old=dg_inline_host_stream;dg_inline_host_stream=s;
     for(int i=0;!failed && i<count;++i)
         if(v[i].iov_len)failed=DGInlinePush(s,v[i].iov_base,v[i].iov_len);
@@ -216,7 +222,13 @@ static ssize_t DGInlineWritev(void *opaque,const struct iovec *v,int count)
 #ifdef VIM_PASSTHROUGH_OPENGL_COMMAND_TIMING
     uint64_t restore_at=DGCommandTimingBegin();
 #endif
+#ifdef __linux__
+    /* SnowBridge: NVIDIA's EGL cannot unbind a context inside glBegin/glEnd; a primitive that spans two batches
+     * keeps its context current on this thread (the next batch of this stream re-uses it). */
+    if(CGLGetCurrentContext()!=previous && !SBCGLCurrentContextInBegin() && CGLSetCurrentContext(previous))failed=1;
+#else
     if(CGLGetCurrentContext()!=previous && CGLSetCurrentContext(previous))failed=1;
+#endif
 #ifdef VIM_PASSTHROUGH_OPENGL_COMMAND_TIMING
     DGCommandTimingEnd("context-restore",0,0,0,restore_at);
 #endif

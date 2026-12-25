@@ -30,6 +30,7 @@ struct sb_ctx {
     int gl_major, gl_minor;
     int row_bytes[2];               /* GL_UNPACK/PACK_ROW_BYTES_APPLE (pixelstore.c) */
     int client_storage;             /* GL_UNPACK_CLIENT_STORAGE_APPLE */
+    int transform_hint;             /* GL_TRANSFORM_HINT_APPLE (0 = GL_DONT_CARE default) */
     int in_begin;                   /* between glBegin and glEnd as seen through the hooks */
     char version_string[160], glsl_string[32];
     char *extension_string;         /* guest-facing host extensions + emulated APPLE ones (apple_emul.c) */   /* guest-visible GL_VERSION / GLSL version (apple_emul.c) */
@@ -45,7 +46,7 @@ int sb_egl_renderer_id(void);
 const char *sb_egl_device_name(void);
 /* probe: what the host GL driver advertises (compat profile preferred) */
 struct sb_probe { int ok; int major, minor, is_core_only; char *extensions; /* space separated, with trailing space */
-    char vendor[128], renderer[256], version[128]; int gl4_core_ok; };
+    char vendor[128], renderer[256], version[128]; int gl4_core_ok; int vram_mb; /* -1 unknown */ };
 const struct sb_probe *sb_gl_probe(void);
 int sb_probe_has_extension(const char *name);
 void sb_apple_group_released(struct sb_group *g);   /* apple_emul.c */

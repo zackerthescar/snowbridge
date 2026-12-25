@@ -393,6 +393,110 @@ static void t_core_profile(struct W *w)
     expect_no_error(w, c, "core profile setup");
     w_send(w, DG_DESTROY, c, 0, NULL, NULL, 0, NULL);
 }
+static void t_iosurface_texture(struct W *w, uint32_t c)
+{
+    setup2d(w, c); clear(w, c, 0, 0, 0);
+    uint32_t tex = w_gen1(w, c, DG_OP_gen_textures);
+    w_op(w, c, DG_OP_bind_texture, GL_TEXTURE_RECTANGLE, tex, 0, 0);
+    w_op(w, c, DG_OP_tex_parameteri, GL_TEXTURE_RECTANGLE, GL_TEXTURE_MIN_FILTER, GL_NEAREST, 0);
+    w_op(w, c, DG_OP_tex_parameteri, GL_TEXTURE_RECTANGLE, GL_TEXTURE_MAG_FILTER, GL_NEAREST, 0);
+    uint32_t red[16]; for (int i = 0; i < 16; ++i) red[i] = 0xFFFF0000u;           /* BGRA words: opaque red */
+    struct pk p; pk_init(&p); p.a[0] = GL_RGBA8; p.a[1] = 4; p.a[2] = 4; p.a[3] = 16; pk_ptr(&p, 4, red, sizeof red);
+    p.a[4] = 0;  /* height 0 => rows */
+    p.n = sizeof red; memset(p.d, 0, 0); memcpy(p.d, red, sizeof red);
+    struct DGReply r = w_send(w, DG_IOSURFACE_TEXTURE, c, DG_REPLY | DG_INPUT_ONLY, p.a, p.d, sizeof red, NULL);
+    CHECK(!r.error && r.result == 1);
+    /* 1: CPU-written surface texture is sampled correctly */
+    w_op(w, c, DG_OP_enable, GL_TEXTURE_RECTANGLE, 0, 0, 0);
+    w_op(w, c, DG_OP_tex_envi, GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE, 0);
+    quad(w, c, 4, 4); read_back(w, c); CHECK_PX(32, 24, 255, 0, 0, "iosurface texture (CPU red)");
+    /* 2: CPU rewrite of the same surface (reuse path) reaches the already bound texture */
+    uint32_t blue[16]; for (int i = 0; i < 16; ++i) blue[i] = 0xFF0000FFu;
+    uint64_t a2[16] = { GL_RGBA8, 4, 4, 16 };
+    r = w_send(w, DG_IOSURFACE_TEXTURE, c, DG_REPLY | DG_INPUT_ONLY, a2, blue, sizeof blue, NULL); CHECK(!r.error && r.result == 1);
+    clear(w, c, 0, 0, 0); quad(w, c, 4, 4); read_back(w, c); CHECK_PX(32, 24, 0, 0, 255, "iosurface texture (CPU rewrite blue)");
+    w_op(w, c, DG_OP_disable, GL_TEXTURE_RECTANGLE, 0, 0, 0);
+    /* 3: GPU write into the surface texture through an FBO becomes visible to the CPU-side readback path */
+    uint32_t fbo = w_gen1(w, c, DG_OP_gen_framebuffers_EXT);
+    w_op(w, c, DG_OP_bind_framebuffer_EXT, 0x8D40, fbo, 0, 0);
+    w_op(w, c, DG_OP_framebuffer_texture2D_EXT, 0x8D40, 0x8CE0, GL_TEXTURE_RECTANGLE, tex);
+    w_op(w, c, DG_OP_viewport, 0, 0, 4, 4);
+    clear(w, c, 0, 1, 0);
+    struct DGIosurfaceWrite wr[4]; memset(wr, 0, sizeof wr);
+    uint64_t fa[16] = { 0, 0, 4 }; struct pk f; pk_init(&f); memcpy(f.a, fa, sizeof fa); pk_ptr(&f, 1, wr, sizeof wr);
+    uint8_t fo[sizeof wr + 8]; r = pk_send(w, DG_FLUSH_IOSURFACE_STATE, c, DG_REPLY | DG_OUTPUT_ONLY, &f, fo);
+    unsigned count = (unsigned)(r.result >> 32);
+    memcpy(wr, fo + (f.a[1] - 1), sizeof wr);
+    printf("flush_iosurface_state: error=%u writes=%u first texture=%llu serial=%llu\n", r.error, count,
+        (unsigned long long)wr[0].texture, (unsigned long long)wr[0].serial);
+    CHECK(!r.error && count == 1 && wr[0].texture == tex);
+    uint8_t back[64]; memset(back, 0, sizeof back);
+    uint64_t ra[16] = { tex, wr[0].serial, 4, 4, 16, 1, 4 };
+    r = w_send(w, DG_READ_IOSURFACE_TEXTURE, c, DG_REPLY | DG_OUTPUT_ONLY, ra, NULL, 64, back);
+    CHECK(!r.error && r.result == 1);
+    CHECK(back[0] == 0 && back[1] == 255 && back[2] == 0 && back[63 - 3 + 1] == 255);   /* BGRA green at first and last pixel */
+    w_op(w, c, DG_OP_bind_framebuffer_EXT, 0x8D40, 0, 0, 0);
+    w_op(w, c, DG_OP_viewport, 0, 0, WID, HEI);
+    expect_no_error(w, c, "iosurface texture");
+}
+static void t_read_rect(struct W *w, uint32_t c)
+{
+    clear(w, c, 0, 0, 0); setup2d(w, c);
+    w_op(w, c, DG_OP_color4f, A_f(1), A_f(1), A_f(0), A_f(1));
+    w_op(w, c, DG_OP_begin, GL_QUADS, 0, 0, 0);
+    w_op(w, c, DG_OP_vertex2f, A_f(0), A_f(0), 0, 0); w_op(w, c, DG_OP_vertex2f, A_f(1), A_f(0), 0, 0);
+    w_op(w, c, DG_OP_vertex2f, A_f(1), A_f(1), 0, 0); w_op(w, c, DG_OP_vertex2f, A_f(0), A_f(1), 0, 0);
+    w_op(w, c, DG_OP_end, 0, 0, 0, 0);
+    uint8_t rect[8 * 8 * 4];
+    uint64_t a[16] = { 8, 8, 40, 30 };      /* x=40,y=30: upper-right quadrant */
+    struct DGReply r = w_send(w, DG_READ_DRAWABLE_RECT, c, DG_REPLY | DG_OUTPUT_ONLY, a, NULL, sizeof rect, rect);
+    CHECK(!r.error);
+    CHECK(rect[2] == 255 && rect[1] == 255 && rect[0] == 0);
+    a[2] = 4; a[3] = 4; r = w_send(w, DG_READ_DRAWABLE_RECT, c, DG_REPLY | DG_OUTPUT_ONLY, a, NULL, sizeof rect, rect);
+    CHECK(!r.error && rect[2] == 0 && rect[1] == 0);   /* lower-left quadrant is black */
+}
+static void t_renderer_memory(struct W *w, uint32_t c)
+{
+    struct DGReply r = w_call(w, c, DG_RENDERER_MEMORY, 0, 0, 0, 0);
+    unsigned video = (unsigned)r.result, texture = (unsigned)(r.result >> 32);
+    printf("renderer memory: error=%u video=%u MB texture=%u MB\n", r.error, video, texture);
+    CHECK(!r.error && video >= 64 && video <= 2047 && texture >= 64 && texture <= 2047);
+}
+static struct { uint64_t offset; uint32_t pitch, w, h; int calls; } g_dirty;
+static void on_dirty(void *o, uint64_t offset, uint32_t pitch, uint32_t w, uint32_t h) { (void)o; g_dirty.offset = offset; g_dirty.pitch = pitch; g_dirty.w = w; g_dirty.h = h; ++g_dirty.calls; }
+static void t_present_mirror(struct W *w, uint32_t c, const char *lib)
+{
+    /* The QEMU device registers its framebuffer; a sealed surface version is presented into it (service connection). */
+    void *h = dlopen(lib, RTLD_NOW | RTLD_NOLOAD);
+    void (*reg)(void *, size_t, void (*)(void *, uint64_t, uint32_t, uint32_t, uint32_t), void *) = h ? dlsym(h, "SBDisplayRegister") : NULL;
+    CHECK(reg != NULL); if (!reg) return;
+    const int SW = 320, SH = 200; const uint32_t pitch = 2048 * 4; const uint64_t off = 4096;
+    size_t bytes = off + (size_t)pitch * SH; uint8_t *vram = calloc(1, bytes); reg(vram, bytes, on_dirty, NULL);
+    /* second GL context sized for the surface */
+    uint32_t c2 = w_create(w, 0, 24, 0, 0, 0); CHECK(c2 != 0); if (!c2 || w_resize(w, c2, SW, SH)) return;
+    w_op(w, c2, DG_OP_viewport, 0, 0, SW, SH);
+    struct DGReply r = w_call(w, c2, DG_SURFACE_ACQUIRE, 501, 1, SW, SH); uint32_t lease = (uint32_t)r.result; CHECK(!r.error && lease);
+    clear(w, c2, 0, 1, 0);                                              /* green */
+    r = w_call(w, c2, DG_SURFACE_PUBLISH, lease, 0, 0, 1); CHECK(!r.error);
+    r = w_call(w, c2, DG_SURFACE_SEAL_VERSION, lease, 1, 0, 0); CHECK(!r.error);
+    /* service connection (separate stream) */
+    struct W sv; CHECK(!w_open(&sv, lib));
+    uint64_t ha[16] = { VIM_GL_SERVICE_MAGIC, VIM_GL_SERVICE_VERSION, 0, 0x1234, 0x5678 };
+    r = w_send(&sv, VIM_GL_SERVICE_HELLO, 0, DG_REPLY, ha, NULL, 0, NULL); CHECK(!r.error);
+    CHECK(r.result & VIM_GL_SERVICE_CAP_PRESENT);
+    uint64_t ho[16] = { 501, 1, SW, SH, 1 };
+    r = w_send(&sv, DG_SURFACE_HOLD, 0, DG_REPLY, ho, NULL, 0, NULL); uint32_t name = (uint32_t)r.result; CHECK(!r.error && name);
+    uint64_t pa[16] = { name, 1, VIM_GL_SERVICE_PRESENT_MIRROR, off, pitch };
+    r = w_send(&sv, DG_SURFACE_HOLD_PRESENT, 0, DG_REPLY, pa, NULL, 0, NULL); CHECK(!r.error && r.result);
+    CHECK(g_dirty.calls == 1 && g_dirty.w == (uint32_t)SW && g_dirty.h == (uint32_t)SH && g_dirty.offset == off && g_dirty.pitch == pitch);
+    const uint8_t *p0 = vram + off, *p1 = vram + off + (size_t)pitch * (SH - 1) + (SW - 1) * 4;
+    CHECK(p0[1] == 255 && p0[2] == 0 && p0[0] == 0 && p1[1] == 255);   /* BGRA green at both corners */
+    /* out-of-range request is refused, never written */
+    pa[3] = bytes; r = w_send(&sv, DG_SURFACE_HOLD_PRESENT, 0, DG_REPLY, pa, NULL, 0, NULL); CHECK(r.error != 0);
+    reg(NULL, 0, NULL, NULL); w_close(&sv); free(vram);
+    w_call(w, c2, DG_SURFACE_RELEASE, lease, 0, 0, 0);
+    w_send(w, DG_DESTROY, c2, 0, NULL, NULL, 0, NULL);
+}
 static void t_interleave(struct W *w, uint32_t c)
 {
     /* context A is inside Begin/End while the stream services context B (guest threads share one stream) */
@@ -436,6 +540,10 @@ int main(int argc, char **argv)
     t_texture_hint(&w, c);
     t_surface_float(&w, c);
     t_dxt(&w, c);
+    t_iosurface_texture(&w, c);
+    t_present_mirror(&w, c, lib);
+    t_read_rect(&w, c);
+    t_renderer_memory(&w, c);
     t_draw_arrays(&w, c);
     t_core_profile(&w);
     w_close(&w);

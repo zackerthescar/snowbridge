@@ -56,8 +56,16 @@ static inline struct DGReply w_send(struct W *w, uint32_t op, uint32_t ctx, uint
     m.op = op; m.context = ctx; m.flags = flags; m.bytes = bytes;
     if (args) for (int i = 0; i < 16; ++i) m.args[i] = args[i];
     struct DGReply r = { 0, 0xdeadbeef, 0 };
-    if (w_write(w, &m, sizeof m)) return r;
-    if (bytes && !(flags & DG_OUTPUT_ONLY) && w_write(w, payload, bytes)) return r;
+    if (bytes && !(flags & DG_OUTPUT_ONLY)) {          /* header + payload in one writev, as the guest transport does */
+        struct iovec v[2] = { { &m, sizeof m }, { (void *)payload, bytes } };
+        size_t total = sizeof m + bytes, done = 0;
+        while (done < total) {
+            struct iovec t[2]; int n = 0; size_t skip = done;
+            for (int i = 0; i < 2; ++i) { if (skip >= v[i].iov_len) { skip -= v[i].iov_len; continue; }
+                t[n].iov_base = (char *)v[i].iov_base + skip; t[n].iov_len = v[i].iov_len - skip; skip = 0; ++n; }
+            ssize_t k = w->api->writev(w->stream, t, n); if (k <= 0) { w->failed = 1; return r; } done += (size_t)k;
+        }
+    } else if (w_write(w, &m, sizeof m)) return r;
     if (bytes && (flags & DG_OUTPUT_ONLY) == DG_OUTPUT_ONLY) { /* output-only: no payload sent */ }
     if (flags & DG_REPLY) {
         if (w_read(w, &r, sizeof r)) { r.error = 0xdeadbeef; return r; }

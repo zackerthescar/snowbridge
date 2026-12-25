@@ -2328,12 +2328,19 @@ static int DGInterpretCommand(struct DGInterpreter *s,int fd,struct DGMessage *m
 #ifdef VIM_BACKING_ASYNC_EXPERIMENT
             reply.result|=DG_CAP_BACKING_COMPLETION;
 #endif
+#ifdef __linux__
+            if(SBDisplayAvailable())reply.result|=VIM_GL_SERVICE_CAP_PRESENT; }
+#else
             if(getenv("VIM_OPENGL_DISPLAY_ENDPOINT"))reply.result|=VIM_GL_SERVICE_CAP_PRESENT; }
+#endif
     }
     else if(m->op==DG_HELLO) {
         const char *layout=DGHostString(m,2);
         if(s->hello || m->context || m->args[0]!=DG_MAGIC || m->args[1]!=DG_VERSION || !layout || strcmp(layout,DG_LAYOUT)) error=-1;
         else { s->hello=1;memcpy(s->surface_namespace,&m->args[3],sizeof(s->surface_namespace));
+#ifdef __linux__
+            if(getenv("SNOWBRIDGE_GL_DEBUG"))fprintf(stderr,"snowbridge-gl: HELLO ok (client features 0x%llx)\n",(unsigned long long)m->args[6]);
+#endif
             if(m->args[5]==DG_HELLO_FEATURES_MAGIC)s->client_features=(unsigned)m->args[6]&DG_FEATURE_LARGE_IOSURFACE_WRITES;
             reply.result=DG_CAP_RETAINED_SURFACES|DG_CAP_SURFACE_EPOCHS|DG_CAP_SURFACE_HOLDS|DG_CAP_SURFACE_RETIREMENT|DG_CAP_SURFACE_VIEWS|DG_CAP_SURFACE_DRAWABLES|DG_CAP_DRAWABLE_ALIASES|DG_CAP_DRAWABLE_PATCHES|DG_CAP_DRAWABLE_READ_RECTS|DG_CAP_CORE_PROFILE|DG_CAP_SYNC_OBJECTS;
             pthread_once(&dg_core_once,DGLoadCoreAPI);
@@ -3062,7 +3069,23 @@ respond:
     if(m->flags&DG_REPLY) error=DGTransfer(fd,&reply,sizeof(reply),1) || DGTransfer(fd,m+1,reply.bytes,1);
     return error?-1:0;
 }
+#ifdef __linux__
+#include "snowbridge-trace.h" /* SNOWBRIDGE_GL_TRACE=1: per-opcode count/time summary on stderr */
+#endif
+static int DGInterpretUntraced(struct DGInterpreter *,int,struct DGMessage *);
 static int DGInterpret(struct DGInterpreter *s,int fd,struct DGMessage *m)
+{
+#ifdef __linux__
+    if(SBTraceEnabled()){
+        uint64_t began=SBTraceNow();uint32_t op=m->op,bytes=m->bytes;
+        int result=DGInterpretUntraced(s,fd,m);
+        SBTraceRecord(op,bytes,SBTraceNow()-began);
+        return result;
+    }
+#endif
+    return DGInterpretUntraced(s,fd,m);
+}
+static int DGInterpretUntraced(struct DGInterpreter *s,int fd,struct DGMessage *m)
 {
 #ifdef VIM_PASSTHROUGH_OPENGL_PACKET_JOURNAL
     if(!s->journal_depth++)DGJournalPacket(s,m);
@@ -3250,7 +3273,13 @@ static void DGInprocessConfigure(void)
 {dg_inprocess_config_error=DGConfigureHost();dg_inprocess_inline=getenv("VIM_PASSTHROUGH_OPENGL_INLINE") && !strcmp(getenv("VIM_PASSTHROUGH_OPENGL_INLINE"),"1");}
 static void DGInprocessServe(struct DGMemoryStream *stream)
 {dg_memory_host_stream=stream;DGServe((void *)(intptr_t)-1);dg_memory_host_stream=NULL;}
-static void *DGInprocessOpen(void) {return DGMemoryStreamOpen(DGInprocessServe);}
+static void *DGInprocessOpen(void)
+{
+#ifdef __linux__
+    if(getenv("SNOWBRIDGE_GL_DEBUG"))fprintf(stderr,"snowbridge-gl: guest stream opened\n");
+#endif
+    return DGMemoryStreamOpen(DGInprocessServe);
+}
 static ssize_t DGInprocessRead(void *s,void *p,size_t n) {return DGMemoryClientRead(s,p,n);}
 static ssize_t DGInprocessWrite(void *s,const void *p,size_t n) {return DGMemoryClientWrite(s,p,n);}
 static ssize_t DGInprocessReadv(void *s,const struct iovec *v,int n) {return DGMemoryClientReadv(s,v,n);}

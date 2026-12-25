@@ -44,12 +44,14 @@ void sb_rb_end(const struct sb_rb *s)
 }
 
 /* ---- state setters / getters ---- */
-static int apple_pname(GLenum p) { return p == GL_PACK_ROW_BYTES_APPLE_SB || p == GL_UNPACK_ROW_BYTES_APPLE_SB || p == GL_UNPACK_CLIENT_STORAGE_APPLE_SB; }
+#define SB_TRANSFORM_HINT_APPLE 0x85B1
+static int apple_pname(GLenum p) { return p == SB_TRANSFORM_HINT_APPLE || p == GL_PACK_ROW_BYTES_APPLE_SB || p == GL_UNPACK_ROW_BYTES_APPLE_SB || p == GL_UNPACK_CLIENT_STORAGE_APPLE_SB; }
 static void set_apple(GLenum p, GLint v)
 {
     CGLContextObj cur = CGLGetCurrentContext(); if (!cur) return;
     struct sb_ctx *c = SB_CTX(cur);
     if (p == GL_UNPACK_CLIENT_STORAGE_APPLE_SB) { c->client_storage = v != 0; return; }
+    if (p == SB_TRANSFORM_HINT_APPLE) { c->transform_hint = v; return; }
     if (v < 0) { raise_invalid_value(); return; }
     c->row_bytes[p == GL_PACK_ROW_BYTES_APPLE_SB] = v;
 }
@@ -57,6 +59,7 @@ static GLint get_apple(GLenum p)
 {
     CGLContextObj cur = CGLGetCurrentContext(); if (!cur) return 0;
     struct sb_ctx *c = SB_CTX(cur);
+    if (p == SB_TRANSFORM_HINT_APPLE) return c->transform_hint ? c->transform_hint : 0x1100;
     return p == GL_UNPACK_CLIENT_STORAGE_APPLE_SB ? c->client_storage : c->row_bytes[p == GL_PACK_ROW_BYTES_APPLE_SB];
 }
 void sb_hook_glPixelStorei(GLenum p, GLint v) { if (apple_pname(p)) set_apple(p, v); else glPixelStorei(p, v); }
@@ -186,4 +189,12 @@ void sb_emul_glGetTexParameterPointervAPPLE(GLenum target, GLenum pname, void **
     if (pname != SB_TEXTURE_RANGE_POINTER_APPLE) { glDeleteTextures(-1, NULL); return; }
     struct sb_texattr *a = texattr(target, 0);
     *params = a ? (void *)a->range_ptr : NULL;
+}
+
+/* GL_APPLE_transform_hint: a hint with no effect on a host that always transforms the same way; stored for queries. */
+void sb_hook_glHint(GLenum target, GLenum mode)
+{
+    if (target != SB_TRANSFORM_HINT_APPLE) { glHint(target, mode); return; }
+    if (mode != 0x1100 && mode != 0x1101 && mode != 0x1102) { glEnable(0xFFFFFFFFu); return; }   /* INVALID_ENUM */
+    set_apple(SB_TRANSFORM_HINT_APPLE, (GLint)mode);
 }

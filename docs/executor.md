@@ -99,3 +99,51 @@ DXT1, client-array DG_DRAW, core 3.2 context + GLSL 1.50, known-limitation inter
 threads (8 streams x 12 open/abandon-in-Begin/shutdown cycles; 0 live streams and 0 live CGL contexts afterwards), bench
 (~3 us round trip, 4-8 M async ops/s, 3 GB/s 256x256 readback in-process). NVIDIA 4090 and Mesa radeonsi pass;
 `SANITIZE=asan` on Mesa clean (NVIDIA's driver cannot run under ASan).
+
+## Renderer memory
+`DG_RENDERER_MEMORY` (CGLDescribeRenderer VideoMemoryMegabytes/TextureMemoryMegabytes) comes from sysfs `mem_info_vram_total` (amdgpu)
+or GL_NVX_gpu_memory_info (NVIDIA), and is **capped to 2047 MB** (10.6's GLCompositor turns MB into a 32-bit byte count;
+`SNOWBRIDGE_GL_MAX_VRAM_MB` / VIM's `VIM_PASSTHROUGH_OPENGL_MAX_VRAM_MB` override). Unknown VRAM => the query fails, never a made-up size.
+NVIDIA 4090 -> 2047, Mesa iGPU -> 512 (real carve-out).
+
+## Inline vs worker-thread stream mode
+`VIM_PASSTHROUGH_OPENGL_INLINE=1` executes each guest write on the *writer's* thread. Both modes pass all tests. Inline restores the
+previously current context after every write batch; a primitive that spans batches therefore keeps its context current
+(NVIDIA cannot unbind inside glBegin) - safe only while the same thread continues the stream. Moving a stream with an open Begin
+between threads (vCPU migration) is not possible on NVIDIA EGL; the default worker-thread mode has no such restriction.
+
+## Throughput (tests/host-gl/bench.c, RTX 4090 / radeonsi iGPU, single stream, in-process)
+| | worker thread | inline |
+|---|---|---|
+| sync round trip (DG_ERROR) | 3.3 / 3.9 us | 7 us (make-current churn per write) |
+| async state calls, 1 message/write | 8.3 M/s | 0.14 M/s |
+| async state calls, 60 KB batches | 11-12 M/s | 21 M/s |
+| immediate triangles (5 msgs) 1 msg/write / batched | 1.5 M/s / 2.1 M/s | 0.1 M/s / 5.8 M/s |
+| client-array DG_DRAW (3 vertices) | 2.4 M/s (NVIDIA) 2.2 M/s (Mesa) | |
+| readback 256x256 | 0.10 ms | 0.11 ms |
+| readback 1024x768 | 0.82 ms (NV) 0.54 (Mesa) | 0.89 |
+| readback 2560x1440 | 4.6 ms (NV) 3.2 (Mesa) | 5.0 |
+Readback breakdown at 2560x1440 on NVIDIA: 3.3 ms glGetTexImage (GPU->host, ~4.4 GB/s), ~0.4 ms surface copy/compare, ~0.9 ms
+stream copy (writev into the stream + client read). On Mesa 1.85 / 0.45 / 0.9. The GL transfer dominates; the wire copy is the second cost.
+
+Phase 2 notes (measured availability): GL_ARB_buffer_storage, GL_ARB_pixel_buffer_object, GL_ARB_sync, GL_EXT_memory_object(+_fd),
+EGL_EXT_image_dma_buf_import are present on both drivers; GL_AMD_pinned_memory (import an arbitrary host pointer) only on Mesa/radeonsi,
+**not** on NVIDIA, and neither driver has an EXT_external_memory_host GL import. So on NVIDIA a guest-RAM readback needs
+GPU -> persistent-mapped PBO (async, fence-polled) -> one memcpy into guest RAM; true zero copy would need a udmabuf-backed
+EGLImage (untested; NVIDIA dma-buf import of system memory for *rendering* is doubtful).
+
+## Presentation into QEMU's framebuffer (Lion)
+Lion's WindowServer renders only through GL (CoreAnimation); nothing reaches the vmware-svga framebuffer unless the host *presents* the
+sealed surface versions (on macOS: VIM's display agent window + a VRAM mirror). The Linux presenter is `snowbridge-display-sender.h`:
+the QEMU device calls `SBDisplayRegister(vram_ptr, bytes, dirty_cb, opaque)` (exported by the .so, call with NULL to unregister).
+Then a service connection (VIM_GL_SERVICE_HELLO) is told `VIM_GL_SERVICE_CAP_PRESENT`, and `DG_SURFACE_HOLD_PRESENT` with
+`args = {hold, epoch, VIM_GL_SERVICE_PRESENT_MIRROR, vram_offset, pitch}` waits for the version's GPU completion, copies its BGRA rows into the
+registered framebuffer (bounds-checked; refused otherwise), and calls `dirty(opaque, offset, pitch, w, h)`. Tested in render.c `t_present_mirror`.
+`DG_CAP_SURFACE_PRESENT_VERSION` (guest-initiated window presentation) stays unavailable.
+
+## Other guest-driven fixes
+* `glHint(GL_TRANSFORM_HINT_APPLE)` (0x85B1; sent by Lion's WindowServer) raised GL_INVALID_ENUM on Linux, which made WindowServer log
+  "Error 0x500 stringing program" and "CoreAnimation: rendering error 500". It is now a stored hint (GL_APPLE_transform_hint is advertised
+  to Legacy contexts).
+* `CGLQueryRendererInfo` from the guest failed (kCGLBadRendererInfo) while `DG_RENDERER_MEMORY` failed; fixed with the VRAM query above.
+* `SNOWBRIDGE_GL_LOG=path` redirects the executor's stderr (QEMU stderr is easily lost in launchers).

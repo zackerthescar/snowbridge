@@ -42,6 +42,8 @@ static void bind_api(void) { eglBindAPI(EGL_OPENGL_API); }
 
 static void egl_init_once(void)
 {
+    const char *logfile = getenv("SNOWBRIDGE_GL_LOG");           /* redirect executor/compat stderr (QEMU job pipes lose stderr) */
+    if (logfile && *logfile) { if (!freopen(logfile, "a", stderr)) perror("SNOWBRIDGE_GL_LOG"); setvbuf(stderr, NULL, _IOLBF, 0); }
     PFNEGLQUERYDEVICESEXTPROC query_devices = (void *)eglGetProcAddress("eglQueryDevicesEXT");
     PFNEGLQUERYDEVICESTRINGEXTPROC query_string = (void *)eglGetProcAddress("eglQueryDeviceStringEXT");
     PFNEGLGETPLATFORMDISPLAYEXTPROC get_display = (void *)eglGetProcAddress("eglGetPlatformDisplayEXT");
@@ -158,6 +160,11 @@ static void probe_fill(void)
         if (e) { size_t l = strlen(e); if (l + 2 > cap) { cap = l + 2; ext = realloc(ext, cap); } memcpy(ext, e, l); len = l; ext[len++] = ' '; ext[len] = 0; }
     }
     g_probe.extensions = ext;
+    g_probe.vram_mb = -1;
+    if (strstr(ext, "GL_NVX_gpu_memory_info ")) {          /* GL_GPU_MEMORY_INFO_DEDICATED_VIDMEM_NVX, in KB */
+        GLint kb = 0; glGetError(); glGetIntegerv(0x9047, &kb);
+        if (!glGetError() && kb > 0) g_probe.vram_mb = (int)(kb / 1024);
+    }
     g_probe.ok = 1;
 }
 static void probe_once_fn(void)
@@ -272,9 +279,11 @@ CGLError CGLQueryRendererInfo(GLuint mask, CGLRendererInfoObj *info, GLint *n)
     struct _CGLRendererInfoObject *r = calloc(1, sizeof(*r)); if (!r) return kCGLBadAlloc;
     r->renderer = sb_egl_renderer_id(); r->accelerated = !sb_egl_device_is_software();
     r->vram_mb = vram_megabytes();
-    if (r->vram_mb < 0 && sb_probe_has_extension("GL_NVX_gpu_memory_info")) {   /* needs a context: use the probe on demand */
-        r->vram_mb = -1;
-    }
+    if (r->vram_mb < 0) r->vram_mb = p->vram_mb;
+    /* 10.6's GLCompositor converts MB to a 32-bit byte count: never report 2048 MB or more to the guest. */
+    int cap = 2047; const char *e = getenv("SNOWBRIDGE_GL_MAX_VRAM_MB");
+    if (e && atoi(e) > 0) cap = atoi(e);
+    if (r->vram_mb > cap) r->vram_mb = cap;
     r->tex_mb = r->vram_mb;
     *info = r; *n = 1; return kCGLNoError;
 }
@@ -440,6 +449,7 @@ const char *CGLErrorString(CGLError e)
 }
 
 /* ------------------------------------------------------------------ OpenCL interop */
+int SBCGLCurrentContextInBegin(void) { int r = tls_current && tls_current->in_begin; if (r) SB_LOG("batch ended inside glBegin on ctx %p: leaving it current\n", (void *)tls_current); return r; }
 int SBCGLShareGroupGetEGL(CGLShareGroupObj group, void **dpy, void **ctx)
 {
     struct sb_group *g = (struct sb_group *)group;
