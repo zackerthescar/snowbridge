@@ -1,6 +1,6 @@
 # OpenCL (agent "opencl")
 
-Status: Part A (host executor) done and tested; Part B guest framework built, installed and verified on SL 10.6.3 and Lion 10.7.5 (CPU fallback path, 32+64 bit); GPU end-to-end waits for the device/executor.
+Status: host executor, guest framework and GPU end-to-end done on SL 10.6.3 and Lion 10.7.5.
 
 ## Part A: host executor (`third_party/vim/PassthroughOpenCL/passthrough-opencl-host.c`)
 
@@ -81,6 +81,31 @@ Keeps `OpenCL.apple` (pristine), creates `OpenCS` = Apple's binary with LC_ID_DY
 ### Test VM / program
 `guest/opencl/run-vm.sh` (own overlay `guest/work/cl/<os>.qcow2`, own OVMF vars/ESP/QMP, ssh 2290 sl / 2291 lion, 8G scope), `guest/opencl/ssh.sh`. `tests/guest-cl/cltest.c` is a plain OpenCL 1.0 app built with the 10.6 SDK headers: device listing, 4 MiB vector add, in-place kernel, sub-range read, __local reduction, 2D image kernels + readback, error codes, build log.
 
-### Results so far (stock VGA VM, no passthrough, so Apple's CPU OpenCL answers through OpenCS)
-* SL 10.6.3 and Lion 10.7.5, 64-bit and 32-bit `cltest -a`: every check on the CPU device passes (32 passed); the only failure is the intended "a GPU device is present" (no GPU stream in that VM). That proves: framework loads in both archs, symbol resolution, OpenCS fallback, `_gcl` re-export, dyld cache.
-* GPU path end-to-end: pending the QEMU device + executor with `libOpenCL` linked and a VM using `VIM=1`.
+### Results (end-to-end on the RTX 4090, `VIM=1` VM with device's QEMU, `libsnowbridge-host.so`, `install-payload.py`)
+| guest | process | `cltest -g -b` |
+|---|---|---|
+| SL 10.6.3 | x86_64, i386 | all pass (33 base; 42 with `-b`; 35 with `-g`) |
+| Lion 10.7.5 | x86_64, i386 | 44/44 |
+* 4 MiB vector add round trip 7.5 ms (SL x86_64); 300 MiB COPY_HOST_PTR/write ~2.6-2.9 GiB/s, read ~0.85 GiB/s.
+* 7 concurrent processes (6x64-bit + 1x32-bit) and 40 sequential runs all pass (SL).
+* Stock VGA VM (no passthrough): only Apple's CPU device, every check passes; `uninstall` restores a byte-identical Apple binary (checked on Lion).
+* Open (not OpenCL, reported to device/executor): on Lion with VIM=1 the screen stays on the verbose boot console although WindowServer/Finder run (`CoreAnimation: rendering error 500`); same with Apple's OpenCL. SL desktop is fine.
+
+### Run it
+    nix develop -c guest/opencl/build.sh check                  # build framework + cltest, check exports
+    nix develop -c bash scripts/qemu-dev.sh                     # device's QEMU
+    nix develop -c env OS=sl VIM=1 guest/opencl/run-vm.sh       # needs guest/images/opencore-sl-vim.img (guest/mac/run.sh builds it)
+    nix develop -c env OS=sl guest/opencl/install.sh install    # in another shell
+    nix develop -c python3 guest/mac/install-payload.py --os sl --port 2290   # device's GL payload, then reboot
+    nix develop -c guest/opencl/ssh.sh scp guest/work/opencl/cltest kiloscale@127.0.0.1:/tmp/
+    nix develop -c guest/opencl/ssh.sh /tmp/cltest -g -b
+
+### Behaviour notes / limits
+* Buffer create/read/write/map larger than 64 MiB are split into several requests by the guest framework (a request
+  carries at most 256 MiB). Event profiling of such a transfer covers only its last chunk. Image and rect transfers
+  are NOT split: over 256 MiB they return CL_OUT_OF_HOST_MEMORY.
+* A share-group context request fails with -1000 (CL_INVALID_GL_CONTEXT_APPLE) whenever sharing is unavailable
+  (on NVIDIA always; see Part A). The original client silently returned a non-sharing context when no token was registered.
+* Platform name/version strings come from Apple's library (1.0 on SL, 1.1 on Lion) while the GPU device reports 1.2.
+  Device 0 is the host GPU, device 1 Apple's CPU device.
+* SL's sshd sometimes does not listen after boot (launchd race, see docs/kiloscale/guest-mac-notes.md): reload ssh.plist in Terminal.

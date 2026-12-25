@@ -916,6 +916,12 @@ VIM_CL_EXPORT cl_context clCreateContext(const cl_context_properties *properties
     }
 
     uint64_t sg_tok = VIMCLLookupGLShareGroupToken(sg);
+    if (sg && !sg_tok) {
+        /* SnowBridge: the GL library never told us the host share group, so a sharing context cannot
+         * be built. Say so now instead of returning a context whose clCreateFromGL* calls all fail. */
+        if (errcode_ret) *errcode_ret = CL_INVALID_GL_CONTEXT_APPLE;
+        return NULL;
+    }
 
     struct VIMCLReq req;
     memset(&req, 0, sizeof(req));
@@ -1220,6 +1226,12 @@ VIM_CL_EXPORT cl_int clFinish(cl_command_queue command_queue)
 /* =========================================================================
  * Memory Object (Buffer & Image) APIs
  * ========================================================================= */
+/* SnowBridge: one wire request carries at most VIM_CL_MAX_PAYLOAD bytes, but buffers may be larger
+ * (the host advertises its real max allocation). Buffer transfers are therefore split into chunks;
+ * the wait list goes with the first chunk and the returned event is that of the last one (so event
+ * profiling of a >64 MiB transfer covers its last chunk only). */
+#define VIM_CL_CHUNK ((size_t)64u << 20)
+
 VIM_CL_EXPORT cl_mem clCreateBuffer(cl_context context, cl_mem_flags flags, size_t size,
                                     void *host_ptr, cl_int *errcode_ret)
 {
@@ -1231,7 +1243,7 @@ VIM_CL_EXPORT cl_mem clCreateBuffer(cl_context context, cl_mem_flags flags, size
         if (errcode_ret) *errcode_ret = CL_INVALID_CONTEXT;
         return NULL;
     }
-    if (size == 0 || size > VIM_CL_MAX_PAYLOAD) {
+    if (size == 0) {
         if (errcode_ret) *errcode_ret = CL_INVALID_BUFFER_SIZE;
         return NULL;
     }
@@ -1249,12 +1261,17 @@ VIM_CL_EXPORT cl_mem clCreateBuffer(cl_context context, cl_mem_flags flags, size
     memset(&req, 0, sizeof(req));
     req.op = VIM_CL_OP_CREATE_BUFFER;
     req.args[0] = c->host_id;
+    /* Large initial data: create empty, then fill in chunks through a temporary queue. */
+    int chunked = need_data && size > VIM_CL_CHUNK;
     req.args[1] = (uint64_t)flags;
+    if (chunked)
+        req.args[1] = (uint64_t)(flags & ~(CL_MEM_USE_HOST_PTR | CL_MEM_COPY_HOST_PTR |
+                                           CL_MEM_HOST_NO_ACCESS | CL_MEM_HOST_READ_ONLY));
     req.args[2] = (uint64_t)size;
-    req.payload_bytes = need_data ? (uint32_t)size : 0u;
+    req.payload_bytes = need_data && !chunked ? (uint32_t)size : 0u;
 
     struct VIMCLResp resp;
-    VIMCLCall(&req, need_data ? host_ptr : NULL, &resp, NULL);
+    VIMCLCall(&req, need_data && !chunked ? host_ptr : NULL, &resp, NULL);
     if (errcode_ret) *errcode_ret = resp.status;
     if (resp.status != CL_SUCCESS || !resp.results[0]) return NULL;
 
@@ -1269,6 +1286,19 @@ VIM_CL_EXPORT cl_mem clCreateBuffer(cl_context context, cl_mem_flags flags, size
     mo->mem_size = size;
     mo->host_ptr = (flags & CL_MEM_USE_HOST_PTR) ? host_ptr : NULL;
     clRetainContext(context);
+    if (chunked) {
+        cl_int e = CL_OUT_OF_HOST_MEMORY;
+        cl_command_queue q = c->num_devs ? clCreateCommandQueue(context, c->devs[0], 0, &e) : NULL;
+        if (q) {
+            e = clEnqueueWriteBuffer(q, (cl_mem)mo, CL_TRUE, 0, size, host_ptr, 0, NULL, NULL);
+            clReleaseCommandQueue(q);
+        }
+        if (e != CL_SUCCESS) {
+            clReleaseMemObject((cl_mem)mo);
+            if (errcode_ret) *errcode_ret = e;
+            return NULL;
+        }
+    }
     return (cl_mem)mo;
 }
 
@@ -2724,6 +2754,20 @@ VIM_CL_EXPORT cl_int clEnqueueReadBuffer(cl_command_queue command_queue, cl_mem 
     if (!m) return CL_INVALID_MEM_OBJECT;
     if (!ptr && size > 0) return CL_INVALID_VALUE;
 
+    if (size > VIM_CL_CHUNK) {
+        /* refuse the whole range up front so that a bad request transfers nothing */
+        if (offset > m->mem_size || size > m->mem_size - offset) return CL_INVALID_VALUE;
+        for (size_t done = 0; done < size;) {
+            size_t n = size - done > VIM_CL_CHUNK ? VIM_CL_CHUNK : size - done;
+            int last = done + n == size;
+            cl_int e = clEnqueueReadBuffer(command_queue, buffer, CL_TRUE, offset + done, n, (unsigned char *)ptr + done,
+                            done ? 0 : num_events_in_wait_list, done ? NULL : event_wait_list,
+                            last ? event : NULL);
+            if (e != CL_SUCCESS) return e;
+            done += n;
+        }
+        return CL_SUCCESS;
+    }
     uint64_t wids[64];
     if (VIMCLCollectWaitEvents(num_events_in_wait_list, event_wait_list, wids))
         return CL_INVALID_EVENT_WAIT_LIST;
@@ -2770,12 +2814,25 @@ VIM_CL_EXPORT cl_int clEnqueueWriteBuffer(cl_command_queue command_queue, cl_mem
     if (!m) return CL_INVALID_MEM_OBJECT;
     if (!ptr && size > 0) return CL_INVALID_VALUE;
 
+    if (size > VIM_CL_CHUNK) {
+        /* refuse the whole range up front so that a bad request transfers nothing */
+        if (offset > m->mem_size || size > m->mem_size - offset) return CL_INVALID_VALUE;
+        for (size_t done = 0; done < size;) {
+            size_t n = size - done > VIM_CL_CHUNK ? VIM_CL_CHUNK : size - done;
+            int last = done + n == size;
+            cl_int e = clEnqueueWriteBuffer(command_queue, buffer, CL_TRUE, offset + done, n, (const unsigned char *)ptr + done,
+                            done ? 0 : num_events_in_wait_list, done ? NULL : event_wait_list,
+                            last ? event : NULL);
+            if (e != CL_SUCCESS) return e;
+            done += n;
+        }
+        return CL_SUCCESS;
+    }
     uint64_t wids[64];
     if (VIMCLCollectWaitEvents(num_events_in_wait_list, event_wait_list, wids))
         return CL_INVALID_EVENT_WAIT_LIST;
 
     size_t hdr = num_events_in_wait_list * 8;
-    if (hdr + size > VIM_CL_MAX_PAYLOAD) return CL_OUT_OF_HOST_MEMORY;
 
     struct VIMCLReq req;
     memset(&req, 0, sizeof(req));

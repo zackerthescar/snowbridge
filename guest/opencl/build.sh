@@ -36,7 +36,7 @@ for arch in x86_64 i386; do
             -Wl,-install_name,$INSTALL_NAME/OpenCL -Wl,-compatibility_version,1.0.0 -Wl,-current_version,2.3.19 \
             "${extra[@]}" -o "$TMP/OpenCL-$variant-$arch"
     done
-    $cc -O1 -Wall -Wextra -Wno-deprecated-declarations "$ROOT/tests/guest-cl/cltest.c" -framework OpenCL -o "$TMP/cltest-$arch"
+    $cc -O1 -Wall -Wextra -Wno-deprecated-declarations "$ROOT/tests/guest-cl/cltest.c" -framework OpenCL -framework OpenGL -o "$TMP/cltest-$arch"
 done
 for variant in 10.6 10.7; do
     sb-lipo -create "$TMP/OpenCL-$variant-x86_64" "$TMP/OpenCL-$variant-i386" -output "$OUT/OpenCL-$variant"

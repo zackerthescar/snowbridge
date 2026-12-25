@@ -3,8 +3,13 @@
  *   cltest            list devices, test the first GPU device (fails if there is none)
  *   cltest -a         also test every other device
  *   cltest -q         one line per check only
+ *   cltest -g         also a CGL share-group context (cl_APPLE_gl_sharing) on the GPU
+ *   cltest -b         also 300 MiB buffer round trips on the GPU (prints bandwidth)
  * Prints "PASS"/"FAIL" per check and a final "RESULT" line. */
 #include <OpenCL/opencl.h>
+#include <OpenCL/cl_gl_ext.h>
+#include <OpenGL/OpenGL.h>
+#include <OpenGL/gl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -169,10 +174,105 @@ out:
     free(a); free(b); free(c);
 }
 
+/* Buffers larger than one wire request (the framework splits them): 300 MiB round trips with verification. */
+static void test_big(cl_device_id dev)
+{
+    cl_int err;
+    const size_t N = (size_t)300 << 18, bytes = N * 4; /* 300 MiB of uints */
+    cl_context ctx = clCreateContext(NULL, 1, &dev, NULL, NULL, &err);
+    cl_command_queue q = clCreateCommandQueue(ctx, dev, 0, &err);
+    cl_uint *h = malloc(bytes);
+    CHECK(h != NULL, "host malloc 300 MiB");
+    if (!h) return;
+    for (size_t i = 0; i < N; ++i) h[i] = (cl_uint)(i * 2654435761u);
+    double t0 = now();
+    cl_mem b = clCreateBuffer(ctx, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, bytes, h, &err);
+    double t1 = now();
+    CHECK(err == CL_SUCCESS && b, "clCreateBuffer 300 MiB COPY_HOST_PTR (%d), %.0f MiB/s", err, 300 / (t1 - t0));
+    if (!b) goto out;
+    const char *src = "__kernel void inc(__global unsigned int *p) { p[get_global_id(0)] += 1u; }";
+    cl_program prog = clCreateProgramWithSource(ctx, 1, &src, NULL, &err);
+    clBuildProgram(prog, 1, &dev, NULL, NULL, NULL);
+    cl_kernel k = clCreateKernel(prog, "inc", &err);
+    clSetKernelArg(k, 0, sizeof(cl_mem), &b);
+    size_t g = N;
+    err = clEnqueueNDRangeKernel(q, k, 1, NULL, &g, NULL, 0, NULL, NULL);
+    CHECK(err == CL_SUCCESS, "kernel over %lu items (%d)", (unsigned long)N, err);
+    memset(h, 0, bytes);
+    t0 = now();
+    err = clEnqueueReadBuffer(q, b, CL_TRUE, 0, bytes, h, 0, NULL, NULL);
+    t1 = now();
+    size_t bad = 0; for (size_t i = 0; i < N; ++i) bad += h[i] != (cl_uint)(i * 2654435761u) + 1u;
+    CHECK(err == CL_SUCCESS && bad == 0, "read 300 MiB (%d), %lu wrong, %.0f MiB/s", err, (unsigned long)bad, 300 / (t1 - t0));
+    for (size_t i = 0; i < N; ++i) h[i] = (cl_uint)~i;
+    cl_event ev = NULL;
+    t0 = now();
+    err = clEnqueueWriteBuffer(q, b, CL_TRUE, 0, bytes, h, 0, NULL, &ev);
+    t1 = now();
+    CHECK(err == CL_SUCCESS && ev && clWaitForEvents(1, &ev) == CL_SUCCESS, "write 300 MiB with event (%d), %.0f MiB/s", err, 300 / (t1 - t0));
+    cl_uint *m = clEnqueueMapBuffer(q, b, CL_TRUE, CL_MAP_READ | CL_MAP_WRITE, 0, bytes, 0, NULL, NULL, &err);
+    CHECK(err == CL_SUCCESS && m, "map 300 MiB (%d)", err);
+    if (m) {
+        bad = 0; for (size_t i = 0; i < N; ++i) bad += m[i] != (cl_uint)~i;
+        CHECK(bad == 0, "mapped contents, %lu wrong", (unsigned long)bad);
+        m[N - 1] = 12345;
+        err = clEnqueueUnmapMemObject(q, b, m, 0, NULL, NULL);
+        cl_uint last = 0; clEnqueueReadBuffer(q, b, CL_TRUE, bytes - 4, 4, &last, 0, NULL, NULL);
+        CHECK(err == CL_SUCCESS && last == 12345, "unmap wrote back (%d, %u)", err, last);
+    }
+    err = clEnqueueReadBuffer(q, b, CL_TRUE, 4, bytes, h, 0, NULL, NULL);
+    CHECK(err == CL_INVALID_VALUE, "large out-of-range read -> CL_INVALID_VALUE (%d)", err);
+    if (ev) clReleaseEvent(ev);
+    clReleaseKernel(k); clReleaseProgram(prog); clReleaseMemObject(b);
+out:
+    free(h); clReleaseCommandQueue(q); clReleaseContext(ctx);
+}
+
+/* cl_APPLE_gl_sharing: either the device advertises it and a GL buffer round trip works, or a share-group
+ * context is refused with an error. */
+static void test_gl(cl_device_id dev)
+{
+    CGLPixelFormatAttribute attr[] = { kCGLPFAAccelerated, (CGLPixelFormatAttribute)0 };
+    CGLPixelFormatObj pf = NULL; CGLContextObj gl = NULL; GLint npf = 0;
+    CGLError ce = CGLChoosePixelFormat(attr, &pf, &npf);
+    if (!ce && pf) ce = CGLCreateContext(pf, NULL, &gl);
+    CHECK(!ce && gl, "CGLCreateContext (%d)", (int)ce);
+    if (!gl) return;
+    CGLSetCurrentContext(gl);
+    printf("GL_RENDERER: %s\n", (const char *)glGetString(GL_RENDERER));
+    GLuint vbo = 0; float v[4] = { 1, 2, 3, 4 };
+    glGenBuffers(1, &vbo); glBindBuffer(GL_ARRAY_BUFFER, vbo); glBufferData(GL_ARRAY_BUFFER, sizeof v, v, GL_STATIC_DRAW); glFinish();
+    char *ex = dstr(dev, CL_DEVICE_EXTENSIONS);
+    int adv = strstr(ex, "cl_APPLE_gl_sharing") != NULL;
+    cl_context_properties props[] = { CL_CONTEXT_PROPERTY_USE_CGL_SHAREGROUP_APPLE, (cl_context_properties)CGLGetShareGroup(gl), 0 };
+    cl_int err = 0;
+    cl_context ctx = clCreateContext(props, 1, &dev, NULL, NULL, &err);
+    printf("cl_APPLE_gl_sharing advertised: %s, share-group context: %d\n", adv ? "yes" : "no", err);
+    if (!adv) {
+        CHECK(!ctx && err != CL_SUCCESS, "GL sharing not advertised -> share-group context refused (%d)", err);
+    } else {
+        CHECK(ctx && err == CL_SUCCESS, "share-group context (%d)", err);
+        cl_mem m = ctx ? clCreateFromGLBuffer(ctx, CL_MEM_READ_WRITE, vbo, &err) : NULL;
+        CHECK(m && err == CL_SUCCESS, "clCreateFromGLBuffer (%d)", err);
+        if (m) {
+            float out[4] = { 0 };
+            cl_command_queue q = clCreateCommandQueue(ctx, dev, 0, &err);
+            clEnqueueAcquireGLObjects(q, 1, &m, 0, NULL, NULL);
+            err = clEnqueueReadBuffer(q, m, CL_TRUE, 0, sizeof out, out, 0, NULL, NULL);
+            clEnqueueReleaseGLObjects(q, 1, &m, 0, NULL, NULL); clFinish(q);
+            CHECK(err == CL_SUCCESS && out[0] == 1 && out[3] == 4, "read GL buffer through CL (%d, %g %g)", err, out[0], out[3]);
+            clReleaseCommandQueue(q); clReleaseMemObject(m);
+        }
+    }
+    if (ctx) clReleaseContext(ctx);
+    free(ex);
+    CGLSetCurrentContext(NULL); CGLDestroyContext(gl);
+}
+
 int main(int argc, char **argv)
 {
-    int all = 0;
-    for (int i = 1; i < argc; ++i) { if (!strcmp(argv[i], "-a")) all = 1; if (!strcmp(argv[i], "-q")) g_quiet = 1; }
+    int all = 0, large = 0, glt = 0;
+    for (int i = 1; i < argc; ++i) { if (!strcmp(argv[i], "-a")) all = 1; if (!strcmp(argv[i], "-q")) g_quiet = 1; if (!strcmp(argv[i], "-b")) large = 1; if (!strcmp(argv[i], "-g")) glt = 1; }
     printf("cltest: %d-bit process\n", (int)(sizeof(void *) * 8));
     cl_uint np = 0; cl_platform_id plats[4];
     cl_int err = clGetPlatformIDs(4, plats, &np);
@@ -204,6 +304,8 @@ int main(int argc, char **argv)
     CHECK(gpu >= 0, "a GPU device is present");
     if (gpu >= 0) test_device(devs[gpu], gpu);
     if (all) for (cl_uint i = 0; i < nd; ++i) if ((int)i != gpu) test_device(devs[i], (int)i);
+    if (large && gpu >= 0) test_big(devs[gpu]);
+    if (glt && gpu >= 0) test_gl(devs[gpu]);
     printf("RESULT %s (%d passed, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass, g_fail);
     return g_fail != 0;
 }
