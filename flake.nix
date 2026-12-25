@@ -57,6 +57,9 @@
         name = "snowbridge-${os}";
         runtimeInputs = [ qemu pkgs.python3 pkgs.dosfstools pkgs.mtools pkgs.coreutils ];
         text = ''
+          # Everything here carries its own rpaths. NixOS' session LD_LIBRARY_PATH (pipewire-jack, gnome-shell) mixes
+          # foreign library versions into QEMU, which then aborts at startup.
+          unset LD_LIBRARY_PATH LD_PRELOAD
           export SNOWBRIDGE_SRC=${guestSrc}
           export QEMU=''${QEMU:-${qemu}/bin/qemu-system-x86_64}
           export GL_LIB=''${GL_LIB-${executor}/lib/libsnowbridge-host.so}
