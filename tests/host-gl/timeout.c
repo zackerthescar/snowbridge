@@ -10,6 +10,7 @@ int main(int argc, char **argv)
 {
     setenv("SNOWBRIDGE_GL_IO_TIMEOUT_MS", "700", 1);
     setenv("SNOWBRIDGE_TEST_SLOW_FINISH_MS", "3500", 1);
+    setenv("SNOWBRIDGE_TEST_SLOW_OP", "clear:1500", 1);
     struct W w; if (w_open(&w, argc > 1 ? argv[1] : ".build/host/libsnowbridge-host.so") || w_hello(&w)) return 2;
     /* 0. a legitimately LONG executing command (3.5 s, 5x the timeout) must complete, never be cancelled */
     uint32_t c = w_create(&w, 0, 24, 0, 0, 0); CHECK(c != 0); CHECK(w_resize(&w, c, 64, 48) == 0);
@@ -36,6 +37,11 @@ int main(int argc, char **argv)
     /* 3. a fresh stream still works */
     struct W v; CHECK(!w_open(&v, argc > 1 ? argv[1] : ".build/host/libsnowbridge-host.so") && !w_hello(&v));
     w_close(&v);
+    /* 3b. an ordinary async command that runs long (clear delayed 1.5 s) while the guest closes the stream: close completes, nothing hangs */
+    { struct W z; CHECK(!w_open(&z, argc > 1 ? argv[1] : ".build/host/libsnowbridge-host.so") && !w_hello(&z));
+      uint32_t cz = w_create(&z, 0, 24, 0, 0, 0); CHECK(cz != 0 && !w_resize(&z, cz, 64, 48));
+      w_op(&z, cz, DG_OP_clear, GL_COLOR_BUFFER_BIT, 0, 0, 0); usleep(100000);                      /* executor now sleeps inside the clear */
+      double tc = now(); w_close(&z); tc = now() - tc; printf("close while a command runs: %.2f s\n", tc); CHECK(tc < 5.0); }
     /* 4. SBStreamWait (optional device helper) */
     int (*sbwait)(void *, int, size_t, uint64_t) = dlsym(w.lib, "SBStreamWait"); CHECK(sbwait != NULL);
     if (sbwait) {

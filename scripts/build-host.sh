@@ -55,6 +55,7 @@ if [ "$SAN" = asan ]; then CFLAGS+=(-fsanitize=address,undefined -fno-sanitize-r
 # placeholders so the dependency scan (-MG) finds the files generated in step 3b
 [ -f "$OUT/gen/sb-writeops.h" ] || : > "$OUT/gen/sb-writeops.h"
 [ -f "$OUT/gen/sb-hookcheck.h" ] || : > "$OUT/gen/sb-hookcheck.h"
+[ -f "$OUT/gen/sb-opnames.h" ] || echo "static const struct { const char *name; unsigned op; } sb_opnames[] = { { 0, 0 } };" > "$OUT/gen/sb-opnames.h"
 
 # 3. GL entry-point glue, generated from exactly what the executor sources mention
 gcc -M -MG "${CFLAGS[@]}" "${DEFS[@]}" "${INCS[@]}" -include "$COMPAT/sb-preamble.h" "$GLSRC/passthrough-opengl-host.c" 2>/dev/null \
@@ -80,6 +81,10 @@ top = max(rows) + 1 if rows else 1
 out = ['/* generated: DG_OP_* that can render/copy into the bound draw framebuffer */', f'#define SB_WRITEOPS_N {top}',
        'static const unsigned char sb_op_writes[SB_WRITEOPS_N] = {'] + [f' [{k}] = 1, /* {v} */' for k, v in sorted(rows.items())] + ['};']
 (gen / 'sb-writeops.h').write_text('\n'.join(out) + '\n')
+# (1b) opcode name table for the test-only SNOWBRIDGE_TEST_SLOW_OP=<name>:<ms> hook
+names = [(m.group(1), int(m.group(2))) for l in ops.read_text().splitlines() for m in [re.match(r'#define DG_OP_(\w+) (\d+)u', l)] if m]
+(gen / 'sb-opnames.h').write_text('static const struct { const char *name; unsigned op; } sb_opnames[] = {\n' +
+    ''.join(f' {{ "{n}", {v}u }},\n' for n, v in names) + ' { "draw", 0x10006u }, { "flush_drawable_state", 0x1003eu }, { "read_drawable", 0x10003u },\n { 0, 0 } };\n')
 # (2) every hooked GL name must still be macro-mapped at the end of the executor translation unit
 hooks = re.findall(r'^#define (gl\w+) sb_hook_\w+', (gen / 'sb-glproc.h').read_text(), re.M)
 chk = ['/* generated: the executor TU must never lose a compat hook macro (see passthrough-opengl-mipmap-host.h) */']

@@ -2227,8 +2227,22 @@ static int DGHeaderValid(const struct DGMessage *header)
 }
 #ifdef __linux__
 /* test-only: SNOWBRIDGE_TEST_SLOW_FINISH_MS delays everything a guest glFinish / readback really sends (see tests/host-gl/timeout.c) */
+#include "sb-opnames.h"
+static __thread int sb_slow_done;    /* the fast read path already delayed this command */
 static void SBTestSlowOp(uint32_t op,uint64_t arg0)
 {
+    /* SNOWBRIDGE_TEST_SLOW_OP=<opcode name or number>:<ms>[,...] delays ANY ordinary command (e.g. draw_arrays:3000) - simulates a long GPU job
+     * that nobody waits for before the stream is closed */
+    static int init;static unsigned slow_op[8];static int slow_ms[8],nslow;
+    if(!init){init=1;const char *e=getenv("SNOWBRIDGE_TEST_SLOW_OP");
+        while(e&&*e&&nslow<8){char name[64];int ms=0,n=0;
+            if(sscanf(e,"%63[^:,]:%d%n",name,&ms,&n)<2)break;
+            unsigned val=0;int found=0;
+            for(unsigned i=0;sb_opnames[i].name;++i)if(!strcmp(sb_opnames[i].name,name)){val=sb_opnames[i].op;found=1;break;}
+            if(!found&&(name[0]>='0'&&name[0]<='9'))val=(unsigned)strtoul(name,NULL,0),found=1;
+            if(found){slow_op[nslow]=val;slow_ms[nslow]=ms;++nslow;}
+            e+=n;if(*e==',')++e;}}
+    for(int i=0;i<nslow;++i)if(slow_op[i]==op)usleep((useconds_t)slow_ms[i]*1000);
     static int slow=-1;if(slow<0){const char *e=getenv("SNOWBRIDGE_TEST_SLOW_FINISH_MS");slow=e?atoi(e):0;}
     if(slow>0&&(op==DG_OP_finish||op==DG_OP_read_pixels||op==DG_READ_DRAWABLE||op==DG_READ_DRAWABLE_RECT||op==DG_READ_IOSURFACE_TEXTURE||op==DG_TEXTURE_READ||
         ((op==DG_FLUSH_DRAWABLE_STATE||op==DG_FLUSH_IOSURFACE_STATE)&&arg0==1)))usleep((useconds_t)slow*1000);
@@ -2272,7 +2286,7 @@ static int DGInterpreterFastRead(struct DGInterpreter *s,int fd,struct DGMessage
     uint64_t began=DGCommandTimingBegin();
 #endif
 #ifdef __linux__
-    SBTestSlowOp(header->op,header->args[0]);
+    if(header->op==DG_READ_DRAWABLE||header->op==DG_READ_DRAWABLE_RECT||header->op==DG_READ_IOSURFACE_TEXTURE){SBTestSlowOp(header->op,header->args[0]);sb_slow_done=1;}
 #endif
     int result=DGInterpreterFastReadCommand(s,fd,header);
 #ifdef VIM_PASSTHROUGH_OPENGL_COMMAND_PROFILE
@@ -3147,7 +3161,7 @@ static int DGInterpret(struct DGInterpreter *s,int fd,struct DGMessage *m)
      * FBO of the context that executed it as GPU-dirty (display lists, instanced/base-vertex draws, clear-buffer, imaging,
      * VIM-internal copies ...). */
     uint32_t op=m->op;
-    SBTestSlowOp(op,m->args[0]);
+    if(sb_slow_done)sb_slow_done=0;else SBTestSlowOp(op,m->args[0]);
     int r=DGInterpretObserved(s,fd,m);
     if(SBOpMayWrite(op))sb_iosurface_note_draw_after();
     /* GPU reset detection: after commands that wait for the GPU (replies, finish) and every 256th command otherwise. */
