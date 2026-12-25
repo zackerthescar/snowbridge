@@ -9,10 +9,13 @@
  * DisplaySenderReady==0, submissions fail with GL_INVALID_OPERATION, no PRESENT capability is advertised.
  * Guest-initiated presentation (DG_CAP_SURFACE_PRESENT_VERSION) stays unavailable: it needs a window system. */
 #include <pthread.h>
+#include <time.h>
 typedef void (*SBDisplayDirtyFn)(void *opaque, uint64_t offset, uint32_t pitch, uint32_t width, uint32_t height);
 static struct { pthread_mutex_t lock; unsigned char *vram; size_t bytes; SBDisplayDirtyFn dirty; void *opaque; uint64_t ticket; } sb_scanout
     = { PTHREAD_MUTEX_INITIALIZER, NULL, 0, NULL, NULL, 0 };
 __attribute__((visibility("default")))
+/* Synchronous: takes the scanout lock, so when this returns (also for vram==NULL) no presenter is copying into the old
+ * framebuffer or calling the old dirty callback any more, and none will. */
 void SBDisplayRegister(void *vram, size_t bytes, SBDisplayDirtyFn dirty, void *opaque)
 {
     pthread_mutex_lock(&sb_scanout.lock);
@@ -26,10 +29,16 @@ static GLenum DGDisplaySubmitSealedMirror(const void *owner,struct DGSurfaceSnap
 {
     if(!SBDisplayAvailable())return GL_INVALID_OPERATION;
     if(!owner || !v || !v->completion || !v->completion_queue || !ticket || v->width<320 || v->height<200)return GL_INVALID_VALUE;
-    for(;;){                                   /* producer completion of this exact version */
+    /* Producer completion of this exact version.  Bounded (SNOWBRIDGE_PRESENT_TIMEOUT_MS, default 3000) so a lost GPU cannot hang
+     * the guest, and abandoned as soon as the device unregisters its framebuffer (shutdown). */
+    struct timespec t0;clock_gettime(CLOCK_MONOTONIC,&t0);
+    long limit_ms=3000;{const char *e=getenv("SNOWBRIDGE_PRESENT_TIMEOUT_MS");if(e&&atol(e)>0)limit_ms=atol(e);}
+    for(;;){
         GLenum ready=DGCompletionQueueWait(v->completion_queue,v->completion);
         if(ready==GL_ALREADY_SIGNALED || ready==GL_CONDITION_SATISFIED)break;
         if(ready!=GL_TIMEOUT_EXPIRED)return GL_INVALID_OPERATION;
+        struct timespec t1;clock_gettime(CLOCK_MONOTONIC,&t1);
+        if(!SBDisplayAvailable() || (t1.tv_sec-t0.tv_sec)*1000L+(t1.tv_nsec-t0.tv_nsec)/1000000L>limit_ms)return GL_INVALID_OPERATION;
     }
     pthread_mutex_lock(&sb_scanout.lock);
     GLenum error=GL_NO_ERROR;

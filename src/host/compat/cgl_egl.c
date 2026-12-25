@@ -393,6 +393,17 @@ CGLError CGLSetCurrentContext(CGLContextObj ctx)
         fprintf(stderr, "snowbridge-gl: refusing to switch GL contexts inside glBegin/glEnd (guest interleaves two contexts on one stream)\n");
         return kCGLBadState;
     }
+    /* Work submitted by a context must be complete before another context of the share group reads what it rendered
+     * (IOSurface pulls, glGetTexImage on a texture another context drew into).  Fence + flush when leaving; the readers
+     * wait on that fence (sb_group_wait_handoff), and entering contexts wait server-side. */
+    if (tls_current && tls_current != c && tls_current->group) {
+        struct sb_group *g = tls_current->group;
+        pthread_mutex_lock(&g->lock);
+        if (g->handoff) glDeleteSync(g->handoff);
+        g->handoff = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0); g->last_ctx = tls_current;
+        pthread_mutex_unlock(&g->lock);
+        glFlush();
+    }
     bind_api();
     EGLDisplay d = sb_egl_display();
     if (!eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, c ? c->egl : EGL_NO_CONTEXT)) {
@@ -400,6 +411,36 @@ CGLError CGLSetCurrentContext(CGLContextObj ctx)
         return c ? kCGLBadContext : kCGLNoError;
     }
     tls_current = c;
+    if (c && c->group && c->group->handoff && c->group->last_ctx != c) {
+        pthread_mutex_lock(&c->group->lock);
+        if (c->group->handoff && c->group->last_ctx != c) glWaitSync(c->group->handoff, 0, GL_TIMEOUT_IGNORED);
+        pthread_mutex_unlock(&c->group->lock);
+    }
+    if (c && c->group && __atomic_load_n(&c->group->refs, __ATOMIC_RELAXED) > 1 && getenv("SNOWBRIDGE_GL_REBIND")) {
+        /* experiment: re-bind every bound texture / FBO attachment so this context re-reads changes made by other contexts */
+        GLint unit = 0, units = 8; glGetIntegerv(GL_ACTIVE_TEXTURE, &unit); glGetIntegerv(GL_MAX_TEXTURE_UNITS, &units); if (units > 16) units = 16;
+        for (GLint u = 0; u < units; ++u) {
+            glActiveTexture(GL_TEXTURE0 + u);
+            GLint r = 0, t = 0; glGetIntegerv(GL_TEXTURE_BINDING_RECTANGLE, &r); glGetIntegerv(GL_TEXTURE_BINDING_2D, &t);
+            if (r) glBindTexture(GL_TEXTURE_RECTANGLE, (GLuint)r);
+            if (t) glBindTexture(GL_TEXTURE_2D, (GLuint)t);
+        }
+        glActiveTexture((GLenum)unit);
+        GLint fb = 0; glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fb);
+        if (fb) for (int a = 0; a < 4; ++a) {
+            GLint type = 0, name = 0; glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + a, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &type);
+            if (type != GL_TEXTURE) continue;
+            glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + a, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &name);
+            glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + a, GL_TEXTURE_RECTANGLE, (GLuint)name, 0);
+        }
+        glGetError();
+    }
+    if (c && getenv("SNOWBRIDGE_GL_KHR_DEBUG")) {          /* driver diagnostics (incomplete textures, shader warnings...) */
+        typedef void (*cbfn)(GLenum, GLenum, GLuint, GLenum, GLsizei, const GLchar *, const void *);
+        void (*dmc)(cbfn, const void *) = (void (*)(cbfn, const void *))eglGetProcAddress("glDebugMessageCallback");
+        extern void sb_khr_cb(GLenum, GLenum, GLuint, GLenum, GLsizei, const GLchar *, const void *);
+        if (dmc) { dmc(sb_khr_cb, NULL); glEnable(0x92E0 /* GL_DEBUG_OUTPUT */); }
+    }
     if (c) sb_iosurface_context_current(c);
     return kCGLNoError;
 }
@@ -463,4 +504,16 @@ int SnowBridgeCLResolveGLShareGroup(CGLShareGroupObj sg, void **egl_display, voi
 {
     if (!sg) { EGLDisplay d = sb_egl_display(); if (d == EGL_NO_DISPLAY) return -1; if (egl_display) *egl_display = d; if (egl_context) *egl_context = NULL; return tls_current ? 0 : -1; }
     return SBCGLShareGroupGetEGL(sg, egl_display, egl_context);
+}
+
+void sb_khr_cb(GLenum src, GLenum type, GLuint id, GLenum sev, GLsizei len, const GLchar *msg, const void *u)
+{ (void)u; (void)len; fprintf(stderr, "KHR src=0x%x type=0x%x id=%u sev=0x%x: %s\n", src, type, id, sev, msg); }
+
+/* CPU-side wait for the work of the context that most recently left the group (used before reading a texture back). */
+void sb_group_wait_handoff(struct sb_group *g)
+{
+    pthread_mutex_lock(&g->lock);
+    GLsync f = g->handoff;
+    if (f && glClientWaitSync(f, GL_SYNC_FLUSH_COMMANDS_BIT, 2000000000ull) == GL_WAIT_FAILED) f = 0;
+    pthread_mutex_unlock(&g->lock);
 }

@@ -3066,6 +3066,12 @@ respond:
         else reply.error|=DG_REPLY_ERROR_EMPTY;
     }
     m->flags=original_flags;
+#ifdef __linux__
+    if((m->flags&DG_REPLY) && getenv("SNOWBRIDGE_GL_OPLOG")){
+        unsigned w[3]={0,0,0};if(reply.bytes>=4)memcpy(&w[0],m+1,reply.bytes<12?reply.bytes:12);
+        fprintf(stderr,"RP %u ctx=%u err=%x res=%llx n=%u d=%x,%x,%x\n",m->op,m->context,reply.error,(unsigned long long)reply.result,reply.bytes,w[0],w[1],w[2]);
+    }
+#endif
     if(m->flags&DG_REPLY) error=DGTransfer(fd,&reply,sizeof(reply),1) || DGTransfer(fd,m+1,reply.bytes,1);
     return error?-1:0;
 }
@@ -3073,9 +3079,62 @@ respond:
 #include "snowbridge-trace.h" /* SNOWBRIDGE_GL_TRACE=1: per-opcode count/time summary on stderr */
 #endif
 static int DGInterpretUntraced(struct DGInterpreter *,int,struct DGMessage *);
+static void SBDumpDraw(const struct DGMessage *m,const char *when)
+{
+    const char *trig=getenv("SNOWBRIDGE_GL_DUMP");if(!trig)return;
+    static unsigned serial;
+    struct stat st;if(stat(trig,&st))return;
+    CGLContextObj cc=CGLGetCurrentContext();if(!cc)return;
+    GLint draw=0,read=0,rb=0,vp[4],pack=0,pbo=0,align=0,db=0;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING_EXT,&draw);glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING_EXT,&read);
+    glGetIntegerv(GL_READ_BUFFER,&rb);glGetIntegerv(GL_VIEWPORT,vp);glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING,&pbo);
+    glGetIntegerv(GL_PACK_ALIGNMENT,&align);glGetIntegerv(GL_DRAW_BUFFER0,&db);
+    GLint w=vp[2]>0&&vp[2]<=1024?vp[2]:0,h=vp[3]>0&&vp[3]<=1024?vp[3]:0;
+    if(!w||!h)return;
+    GLint att=0,type=0;
+    glGetFramebufferAttachmentParameterivEXT(GL_DRAW_FRAMEBUFFER_EXT,GL_COLOR_ATTACHMENT0_EXT,GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE_EXT,&type);
+    if(type==GL_TEXTURE)glGetFramebufferAttachmentParameterivEXT(GL_DRAW_FRAMEBUFFER_EXT,GL_COLOR_ATTACHMENT0_EXT,GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME_EXT,&att);
+    GLenum prior=glGetError();(void)prior;
+    glBindBuffer(GL_PIXEL_PACK_BUFFER,0);glPixelStorei(GL_PACK_ALIGNMENT,1);
+    glBindFramebufferEXT(GL_READ_FRAMEBUFFER_EXT,(GLuint)draw);if(draw)glReadBuffer(GL_COLOR_ATTACHMENT0_EXT);
+    unsigned char *px=malloc((size_t)w*h*4);double sum[4]={0,0,0,0};unsigned nz=0;
+    if(px){glReadPixels(vp[0],vp[1],w,h,GL_RGBA,GL_UNSIGNED_BYTE,px);
+        if(!glGetError())for(size_t i=0;i<(size_t)w*h;++i){for(int k=0;k<4;++k)sum[k]+=px[4*i+k];nz+=px[4*i]|px[4*i+1]|px[4*i+2]|px[4*i+3]?1:0;}
+        free(px);}
+    glBindFramebufferEXT(GL_READ_FRAMEBUFFER_EXT,(GLuint)read);glReadBuffer((GLenum)rb);
+    glPixelStorei(GL_PACK_ALIGNMENT,align);glBindBuffer(GL_PIXEL_PACK_BUFFER,(GLuint)pbo);glGetError();
+    double n=(double)w*h;GLint cm[4]={1,1,1,1};glGetIntegerv(GL_COLOR_WRITEMASK,cm);
+    GLint sc=0,sbox[4]={0,0,0,0};glGetIntegerv(GL_SCISSOR_TEST,&sc);glGetIntegerv(GL_SCISSOR_BOX,sbox);
+    GLint bl=0,prog=0,fp=0;glGetIntegerv(GL_BLEND,&bl);glGetIntegerv(GL_CURRENT_PROGRAM,&prog);fp=glIsEnabled(GL_FRAGMENT_PROGRAM_ARB);
+    char texinfo[400];texinfo[0]=0;
+    {GLint au=0;glGetIntegerv(GL_ACTIVE_TEXTURE,&au);GLint pb=0;glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING,&pb);
+     for(int u=0;u<4;++u){glActiveTexture(GL_TEXTURE0+u);GLint t=0;glGetIntegerv(GL_TEXTURE_BINDING_RECTANGLE,&t);if(!t)continue;
+        GLint tw=0,th=0;glGetTexLevelParameteriv(GL_TEXTURE_RECTANGLE,0,GL_TEXTURE_WIDTH,&tw);glGetTexLevelParameteriv(GL_TEXTURE_RECTANGLE,0,GL_TEXTURE_HEIGHT,&th);
+        unsigned nzt=0;double tot=1;
+        if(tw>0&&th>0&&tw<=2048&&th<=2048){unsigned char *tp=malloc((size_t)tw*th*4);if(tp){glPixelStorei(GL_PACK_ALIGNMENT,1);
+            glGetTexImage(GL_TEXTURE_RECTANGLE,0,GL_RGBA,GL_UNSIGNED_BYTE,tp);if(!glGetError()){tot=(double)tw*th;for(size_t i=0;i<(size_t)tw*th;++i)nzt+=tp[4*i]|tp[4*i+1]|tp[4*i+2]|tp[4*i+3]?1:0;}free(tp);}}
+        size_t l=strlen(texinfo);snprintf(texinfo+l,sizeof texinfo-l," u%d:t%d(%dx%d)nz=%.0f%%",u,t,tw,th,100.0*nzt/tot);}
+     glActiveTexture((GLenum)au);glPixelStorei(GL_PACK_ALIGNMENT,align);glGetError();}
+    fprintf(stderr,"DUMP #%u %s op=%u ctx=%u fbo=%d tex=%d vp=%d,%d,%d,%d nz=%.1f%% mean=%.1f,%.1f,%.1f,%.1f cmask=%d%d%d%d scissor=%d(%d,%d,%d,%d) blend=%d prog=%d fp=%d tex:%s\n",++serial,when,m->op,m->context,draw,att,
+        vp[0],vp[1],vp[2],vp[3],100.0*nz/n,sum[0]/n,sum[1]/n,sum[2]/n,sum[3]/n,cm[0],cm[1],cm[2],cm[3],sc,sbox[0],sbox[1],sbox[2],sbox[3],bl,prog,fp,texinfo);
+}
 static int DGInterpret(struct DGInterpreter *s,int fd,struct DGMessage *m)
 {
 #ifdef __linux__
+    if(getenv("SNOWBRIDGE_GL_DUMP")&&(m->op==DG_OP_end||m->op==DG_OP_clear||m->op==DG_DRAW||m->op==DG_OP_draw_arrays||m->op==DG_OP_draw_elements)){
+        uint32_t op=m->op;int r=DGInterpretUntraced(s,fd,m);
+        struct DGHostContext *hc=NULL;(void)hc;SBDumpDraw(m,"after");(void)op;return r;
+    }
+    if(getenv("SNOWBRIDGE_GL_UPLOADLOG")&&(m->op==DG_OP_tex_image2D||m->op==DG_OP_tex_sub_image2D)&&m->bytes){
+        const unsigned char *d=(const unsigned char *)(m+1);size_t nz=0,n=m->bytes;for(size_t i=0;i<n;++i)nz+=d[i]!=0;
+        GLint rl=0,al=0,cs=0;glGetIntegerv(GL_UNPACK_ROW_LENGTH,&rl);glGetIntegerv(GL_UNPACK_ALIGNMENT,&al);glGetIntegerv(0x85B2,&cs);glGetError();
+        fprintf(stderr,"UPLOAD op=%u ctx=%u bytes=%u nz=%.1f%% args=%llx,%llx,%llx,%llx,%llx,%llx,%llx unpack: rowlen=%d align=%d client_storage=%d\n",m->op,m->context,m->bytes,100.0*nz/n,
+            (unsigned long long)m->args[0],(unsigned long long)m->args[1],(unsigned long long)m->args[2],(unsigned long long)m->args[3],(unsigned long long)m->args[4],(unsigned long long)m->args[5],(unsigned long long)m->args[6],rl,al,cs);
+    }
+    if(getenv("SNOWBRIDGE_GL_OPLOG")){
+        fprintf(stderr,"OP %u ctx=%u fl=%x b=%u a=%llx,%llx,%llx,%llx,%llx\n",m->op,m->context,m->flags,m->bytes,(unsigned long long)m->args[0],
+            (unsigned long long)m->args[1],(unsigned long long)m->args[2],(unsigned long long)m->args[3],(unsigned long long)m->args[4]);
+    }
     if(SBTraceEnabled()){
         uint64_t began=SBTraceNow();uint32_t op=m->op,bytes=m->bytes;
         int result=DGInterpretUntraced(s,fd,m);
@@ -3280,10 +3339,39 @@ static void *DGInprocessOpen(void)
 #endif
     return DGMemoryStreamOpen(DGInprocessServe);
 }
+#ifdef __linux__
+/* SNOWBRIDGE_GL_CAPTURE=<prefix>: record every client->host write (and the length of every client read) of each stream into
+ * <prefix>.<n> so tests/host-gl/replay can re-run a guest session without a VM.  Record: u32 tag(1=write,2=read), u32 len, bytes. */
+static pthread_mutex_t sb_cap_lock=PTHREAD_MUTEX_INITIALIZER;
+static struct { void *s; FILE *f; } sb_cap[64];
+static unsigned sb_cap_count;
+static FILE *SBCapFile(void *s)
+{
+    const char *prefix=getenv("SNOWBRIDGE_GL_CAPTURE");if(!prefix||!*prefix)return NULL;
+    pthread_mutex_lock(&sb_cap_lock);FILE *f=NULL;
+    for(unsigned i=0;i<64&&i<sb_cap_count;++i)if(sb_cap[i].s==s){f=sb_cap[i].f;break;}
+    if(!f&&sb_cap_count<64){char name[512];snprintf(name,sizeof name,"%s.%u",prefix,sb_cap_count);f=fopen(name,"wb");
+        sb_cap[sb_cap_count].s=s;sb_cap[sb_cap_count].f=f;++sb_cap_count;}
+    pthread_mutex_unlock(&sb_cap_lock);return f;
+}
+static void SBCapRecord(void *s,uint32_t tag,const struct iovec *v,int n,size_t len)
+{
+    FILE *f=SBCapFile(s);if(!f)return;
+    pthread_mutex_lock(&sb_cap_lock);
+    uint32_t head[2]={tag,(uint32_t)len};fwrite(head,4,2,f);
+    if(tag==1)for(int i=0;i<n;++i)fwrite(v[i].iov_base,1,v[i].iov_len,f);
+    fflush(f);pthread_mutex_unlock(&sb_cap_lock);
+}
+static ssize_t DGInprocessRead(void *s,void *p,size_t n) {ssize_t k=DGMemoryClientRead(s,p,n);if(k>0)SBCapRecord(s,2,NULL,0,(size_t)k);return k;}
+static ssize_t DGInprocessWrite(void *s,const void *p,size_t n) {struct iovec v={(void *)p,n};SBCapRecord(s,1,&v,1,n);return DGMemoryClientWrite(s,p,n);}
+static ssize_t DGInprocessReadv(void *s,const struct iovec *v,int n) {ssize_t k=DGMemoryClientReadv(s,v,n);if(k>0)SBCapRecord(s,2,NULL,0,(size_t)k);return k;}
+static ssize_t DGInprocessWritev(void *s,const struct iovec *v,int n) {size_t t=0;for(int i=0;i<n;++i)t+=v[i].iov_len;SBCapRecord(s,1,v,n,t);return DGMemoryClientWritev(s,v,n);}
+#else
 static ssize_t DGInprocessRead(void *s,void *p,size_t n) {return DGMemoryClientRead(s,p,n);}
 static ssize_t DGInprocessWrite(void *s,const void *p,size_t n) {return DGMemoryClientWrite(s,p,n);}
 static ssize_t DGInprocessReadv(void *s,const struct iovec *v,int n) {return DGMemoryClientReadv(s,v,n);}
 static ssize_t DGInprocessWritev(void *s,const struct iovec *v,int n) {return DGMemoryClientWritev(s,v,n);}
+#endif
 static int DGInprocessShutdown(void *s) {return DGMemoryStreamShutdown(s);}
 static int DGInprocessClose(void *s) {return DGMemoryStreamCloseAndWait(s);}
 __attribute__((visibility("default")))

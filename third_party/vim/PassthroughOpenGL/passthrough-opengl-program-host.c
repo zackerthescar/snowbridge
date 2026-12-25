@@ -22,6 +22,9 @@ static void DGHostGetARBProgramiv(struct DGHostContext *,GLenum,GLenum,GLint *);
 static int DGHostARBUsesHardware(void)
 {
     CGLContextObj c=CGLGetCurrentContext();GLint screen=0,accelerated=1;
+#ifdef __linux__
+    if(getenv("SNOWBRIDGE_ARB_PLAIN"))return 0;
+#endif
     return !c||CGLGetVirtualScreen(c,&screen)||
         CGLDescribePixelFormat(CGLGetPixelFormat(c),screen,kCGLPFAAccelerated,&accelerated)||accelerated;
 }

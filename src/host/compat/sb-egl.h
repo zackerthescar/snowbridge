@@ -19,6 +19,7 @@ struct sb_group {
     struct sb_fence *fences; unsigned next_fence;    /* GL_APPLE_fence emulation (apple_emul.c) */
     EGLContext service;             /* lazily created context used to pull GPU data when no group context is current */
     pthread_mutex_t service_lock;
+    struct sb_ctx *last_ctx; GLsync handoff;   /* cross-context ordering: fence from the context that last left (see CGLSetCurrentContext) */
 };
 struct sb_pixfmt { int profile, accelerated, depth, stencil, renderer, screens; };
 struct sb_ctx {
@@ -63,3 +64,5 @@ int sb_gl_name_known(const char *name);
 int sb_debug_enabled(void);
 #define SB_LOG(...) do { if (sb_debug_enabled()) fprintf(stderr, "snowbridge-gl: " __VA_ARGS__); } while (0)
 #endif
+
+void sb_group_wait_handoff(struct sb_group *g);

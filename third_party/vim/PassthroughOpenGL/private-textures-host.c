@@ -208,6 +208,9 @@ GLenum DGPrivateTextureClaim(struct DGPrivateTextures *r,GLuint name)
 {
     DG_PRIVATE_GUARD;
     struct DGPrivateTexture *p=DGPrivateTextureFind(r,name);if(!p)return GL_NO_ERROR;
+#ifdef __linux__
+    if(getenv("SNOWBRIDGE_GL_DEBUG"))fprintf(stderr,"snowbridge-gl: private texture CLAIM name=%u storage=%p %dx%d\n",name,(void *)p->storage,(int)p->width,(int)p->height);
+#endif
     if(r->tracking_failed)return GL_OUT_OF_MEMORY;
     if(!DGPrivateTexturesCurrent(r))return GL_INVALID_OPERATION;
     CGLContextObj previous=CGLGetCurrentContext();
