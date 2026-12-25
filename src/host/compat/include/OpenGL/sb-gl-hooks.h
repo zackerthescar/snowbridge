@@ -1,0 +1,35 @@
+/* Executor-visible replacements for GL entry points (implemented in cgl_iosurface.c / apple_emul.c).
+ * gen-glproc.py turns each SB_EMULATE line into `#define glName sb_xxx` for direct calls and into a table entry
+ * so dlsym(RTLD_DEFAULT,"glName") lookups return the replacement too. */
+#ifndef SB_GL_HOOKS_H
+#define SB_GL_HOOKS_H
+#ifdef __cplusplus
+extern "C" {
+#endif
+/* ---- IOSurface-texture coherence hooks (cgl_iosurface.c) ---- */
+void sb_hook_glBindTexture(GLenum target, GLuint texture); /* SB_EMULATE glBindTexture sb_hook_glBindTexture : GL_VERSION_1_1 */
+void sb_hook_glDeleteTextures(GLsizei n, const GLuint *textures); /* SB_EMULATE glDeleteTextures sb_hook_glDeleteTextures : GL_VERSION_1_1 */
+void sb_hook_glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, const void *pixels); /* SB_EMULATE glTexImage2D sb_hook_glTexImage2D : GL_VERSION_1_1 */
+void sb_hook_glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLenum type, const void *pixels); /* SB_EMULATE glTexSubImage2D sb_hook_glTexSubImage2D : GL_VERSION_1_1 */
+void sb_hook_glCopyTexImage2D(GLenum target, GLint level, GLenum internalformat, GLint x, GLint y, GLsizei width, GLsizei height, GLint border); /* SB_EMULATE glCopyTexImage2D sb_hook_glCopyTexImage2D : GL_VERSION_1_1 */
+void sb_hook_glCopyTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint x, GLint y, GLsizei width, GLsizei height); /* SB_EMULATE glCopyTexSubImage2D sb_hook_glCopyTexSubImage2D : GL_VERSION_1_1 */
+void sb_hook_glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level); /* SB_EMULATE glFramebufferTexture2D sb_hook_glFramebufferTexture2D : GL_VERSION_3_0, GL_ARB_framebuffer_object */
+void sb_hook_glFramebufferTexture2DEXT(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level); /* SB_EMULATE glFramebufferTexture2DEXT sb_hook_glFramebufferTexture2DEXT : GL_EXT_framebuffer_object, GL_VERSION_3_0 */
+/* ---- Apple pixel-store state and transfer wrappers (pixelstore.c) ---- */
+void sb_hook_glPixelStorei(GLenum pname, GLint param); /* SB_EMULATE glPixelStorei sb_hook_glPixelStorei : GL_VERSION_1_1 */
+void sb_hook_glPixelStoref(GLenum pname, GLfloat param); /* SB_EMULATE glPixelStoref sb_hook_glPixelStoref : GL_VERSION_1_1 */
+void sb_hook_glGetIntegerv(GLenum pname, GLint *data); /* SB_EMULATE glGetIntegerv sb_hook_glGetIntegerv : GL_VERSION_1_1 */
+void sb_hook_glGetFloatv(GLenum pname, GLfloat *data); /* SB_EMULATE glGetFloatv sb_hook_glGetFloatv : GL_VERSION_1_1 */
+void sb_hook_glGetDoublev(GLenum pname, GLdouble *data); /* SB_EMULATE glGetDoublev sb_hook_glGetDoublev : GL_VERSION_1_1 */
+void sb_hook_glGetBooleanv(GLenum pname, GLboolean *data); /* SB_EMULATE glGetBooleanv sb_hook_glGetBooleanv : GL_VERSION_1_1 */
+void sb_hook_glTexImage1D(GLenum target, GLint level, GLint internalformat, GLsizei width, GLint border, GLenum format, GLenum type, const void *pixels); /* SB_EMULATE glTexImage1D sb_hook_glTexImage1D : GL_VERSION_1_1 */
+void sb_hook_glTexImage3D(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLsizei depth, GLint border, GLenum format, GLenum type, const void *pixels); /* SB_EMULATE glTexImage3D sb_hook_glTexImage3D : GL_VERSION_1_2 */
+void sb_hook_glTexSubImage1D(GLenum target, GLint level, GLint xoffset, GLsizei width, GLenum format, GLenum type, const void *pixels); /* SB_EMULATE glTexSubImage1D sb_hook_glTexSubImage1D : GL_VERSION_1_1 */
+void sb_hook_glTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLenum type, const void *pixels); /* SB_EMULATE glTexSubImage3D sb_hook_glTexSubImage3D : GL_VERSION_1_2 */
+void sb_hook_glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, void *pixels); /* SB_EMULATE glReadPixels sb_hook_glReadPixels : GL_VERSION_1_1 */
+void sb_hook_glDrawPixels(GLsizei width, GLsizei height, GLenum format, GLenum type, const void *pixels); /* SB_EMULATE glDrawPixels sb_hook_glDrawPixels : GL_VERSION_1_1 */
+void sb_hook_glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, void *pixels); /* SB_EMULATE glGetTexImage sb_hook_glGetTexImage : GL_VERSION_1_1 */
+#ifdef __cplusplus
+}
+#endif
+#endif

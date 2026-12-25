@@ -98,8 +98,16 @@ static int DGMachHostTransfer(void *buffer,size_t bytes,int writing)
 #define DG_MEMORY_HOST_TRANSFER DGMachHostTransfer
 #endif
 #include "passthrough-opengl-wire.h"
+#ifdef SNOWBRIDGE_NO_OPENCL
+#include "snowbridge-no-opencl.h" /* SnowBridge: OpenCL executor not built; HELLO is refused via the protocol */
+#else
 #include "../PassthroughOpenCL/passthrough-opencl-host.c"
+#endif
+#ifdef SNOWBRIDGE_NO_VIDEO
+#include "snowbridge-no-video.h" /* SnowBridge: VideoToolbox bridge is macOS-only */
+#else
 #include "../PassthroughVideo/passthrough-video-host.c"
+#endif
 #ifdef VIM_PASSTHROUGH_OPENGL_COMMAND_PROFILE
 #include "direct-command-profile-host.c"
 #endif

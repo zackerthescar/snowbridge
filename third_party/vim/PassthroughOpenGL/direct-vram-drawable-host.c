@@ -2,7 +2,11 @@
  * An aligned complete backing stays shared with QEMU. Arbitrary drawing
  * views/clip pieces move with GPU blits, never CPU pixel IPC/readback.
  * Guest CPU exclusion remains held until our GPU transaction completes. */
+#ifdef __linux__
+#include "snowbridge-vram-memory.h" /* SnowBridge: Mach shared-memory import is macOS-only; stays "unavailable" */
+#else
 #include "../vendor/qemu/hw/display/vim-vram-memory.h"
+#endif
 #include <sys/stat.h>
 #include <fcntl.h>
 struct DGVRAMDrawableBacking {

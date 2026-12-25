@@ -400,7 +400,11 @@ static GLenum DGSurfaceDrawable(struct DGHostContext *c,struct DGSurfaceLease *p
 }
 #include "passthrough-opengl-surface-snapshot-host.c"
 #include "passthrough-opengl-surface-copy-host.c"
+#ifdef __linux__
+#include "snowbridge-display-sender.h" /* SnowBridge: no macOS display agent on Linux */
+#else
 #include "direct-display-sender-host.c"
+#endif
 static int DGSurfaceCommandImpl(struct DGHostContext *c,struct DGMessage *m,struct DGReply *r)
 {
     if((m->bytes && m->op!=DG_SURFACE_UPLOAD && m->op!=DG_SURFACE_PUBLISH_REGIONS && m->op!=DG_SURFACE_COPY_REGIONS && m->op!=DG_SURFACE_SEALED_REGIONS) || c->inside_begin || !(c->surface_namespace[0]|c->surface_namespace[1])) {
