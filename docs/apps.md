@@ -104,3 +104,34 @@ Six samples each with a moving game, so treat them as ranges.
 | Flurry, **Arabesque** | both render correctly (so the black QC savers are SL-only) |
 * Once on each OS a Finder icon view was blank (also in the guest's screencapture) after Core Image runs, until the view was
   toggled. Not reproduced when tried on purpose.
+
+## Soak (soak.py 30, HEAD 311d0e8, SL 1280x800, SNOWBRIDGE_GL_DEBUG=1)
+12 cycles, 31.6 min: OpenArena windowed + full screen, Xonotic, glprobe + cltest (GL sharing test; the first cycle's cltest
+was missing on the overlay), CI set, TextEdit/Chess/Safari/System Preferences, Flurry, Dock restart. Sampled after every step (soak.csv).
+| | start | cycle 1 | cycle 4 | cycle 8 | cycle 12 |
+|---|---|---|---|---|---|
+| QEMU RSS MiB (includes 4 GiB guest RAM) | 1310 | 2405 | 2920 | 3018 | 3081 |
+| threads / fds | 11 / 72 | 12 / 78 | 11 / 80 | 11 / 78 | 10 / 78 |
+| QEMU VRAM MiB | 38 | 44 | 44 | 47 | 48 |
+| live CGL contexts / created | 4 / 6 | 4 / 40 | 4 / 148 | 4 / 292 | 4 / 436 |
+| executor error lines | 0 | 0 | 0 | 0 | 0 |
+No leak visible in contexts, threads, fds or VRAM; RSS growth slows as guest RAM gets touched (30 min cannot exclude a slow leak).
+Afterwards no test app was left running and latency was 0.2 s. The soak's `display_alive` column is invalid (bug in the
+check, since fixed). The guest wrote configd crash reports at every boot, and one loginwindow crash report around the
+GPU_PRESENT=1 reboot (not investigated).
+
+## Core Image bug 2: root cause (traced with DTrace in SL; fix proven on a private executor build, not in the tree)
+1. CI renders into an FBO, later binds that buffer as a pbuffer texture with `CGLTexImagePBuffer`.
+2. CGL sends selector 0x3e5 to every virtual screen. Screen 0 (the SnowBridge GLEngine) returns 0; screen 1, Apple's
+   `GLEngineStock` software renderer, returns 10007 (kCGLBadState), so the call fails.
+3. CI falls back to a CPU bitmap read through the old FBO texture from an unshared context: zeros.
+4. Screen 1 is Apple's because the host never reports `DG_NATIVE_SOFTWARE` (our CGL layer has one virtual screen), so
+   VIM's engine adds no recovery screen of its own.
+
+Evidence (executor patched only to claim `DG_NATIVE_SOFTWARE`): CI set 41/41 match on SL and Lion (mean 0.053/0.054, was
+26/15 and 25/16); full-screen chain off-screen GPU vs software 0.26 levels (was 58) and on screen 17.0, the same figures
+KiloScale's own logs show for that script (0.26 / 18.6); 6.8-7.3 fps. `NSOpenGLPFANoRecovery` in the app also gives 41/41
+on an unpatched build. The proper fix is a real second, non-accelerated virtual screen in the host CGL layer (executor);
+an actual switch to that screen is untested. Not fixed by this: the three QC savers stay black on SL.
+Lion only: cifilters.py ends with glGetError 0x502, with and without the recovery screen (not traced).
+Tracing scripts: tests/guest-gl/ci_trace.d, ci_ctx.d, ci_qc.d (`CIWAIT=20 python cifilters.py ...` prints the PID).

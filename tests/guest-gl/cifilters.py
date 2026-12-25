@@ -17,7 +17,11 @@ out = len(sys.argv) > 1 and sys.argv[1] or '.'
 app = NSApplication.sharedApplication()
 rect = CGRectMake(0, 0, W, H)
 
-pf = NSOpenGLPixelFormat.alloc().initWithAttributes_([NSOpenGLPFAAccelerated, NSOpenGLPFAColorSize, 32, NSOpenGLPFAAlphaSize, 8, 0])
+import os
+attrs = [NSOpenGLPFAAccelerated, NSOpenGLPFAColorSize, 32, NSOpenGLPFAAlphaSize, 8]
+if os.environ.get('CI_NORECOVERY'):   # one virtual screen: no software recovery renderer in the pixel format
+    attrs.append(72)   # NSOpenGLPFANoRecovery
+pf = NSOpenGLPixelFormat.alloc().initWithAttributes_(attrs + [0])
 glc = NSOpenGLContext.alloc().initWithFormat_shareContext_(pf, None)
 glc.makeCurrentContext()
 GL.glGetString.restype = ctypes.c_char_p
@@ -99,6 +103,9 @@ def ppm(path, a):
     f.write(rgb.tostring()); f.close()
 total = []
 only = sys.argv[2:]
+import os
+if os.environ.get('CIWAIT'):   # let a tracer attach: all GL libraries are loaded by now
+    print "PID", os.getpid(); sys.stdout.flush(); time.sleep(float(os.environ['CIWAIT']))
 if only:
     FILTERS = [dict([(k, (k, v)) for k, v in FILTERS])[x] for x in only]
 for n, (name, kw) in enumerate(FILTERS):

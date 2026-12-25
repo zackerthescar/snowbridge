@@ -46,7 +46,8 @@ def sample(pid):
 def display_alive(q):
     """A Finder view toggle must reach the screen within 15 s."""
     ssh("osascript -e 'tell application \"Finder\" to activate' -e 'tell application \"Finder\" to if (count windows) is 0 then open (path to applications folder)'")
-    time.sleep(2)
+    ssh("osascript -e 'tell application \"Finder\" to set current view of front window to icon view'")   # known start state
+    time.sleep(4)
     def grab():
         q.screendump(os.path.join(W, "soak.ppm"), "ppm")
         d = open(os.path.join(W, "soak.ppm"), "rb").read()
