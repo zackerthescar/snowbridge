@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""Check localization resources and real bundle lookup without driving the UI."""
+import collections
+import argparse
+import json
+from pathlib import Path
+import plistlib
+import re
+import shutil
+import subprocess
+import tempfile
+import xml.etree.ElementTree as ET
+
+source = Path(__file__).resolve().parents[1]
+app_source = source / 'VirtualIntelMac'
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--derived-data', type=Path, help='also check the built app and its production objects')
+parser.add_argument('--configuration', default='Debug', choices=('Debug', 'Release'))
+options = parser.parse_args()
+catalog = app_source / 'Localizable.xcstrings'
+assert catalog.is_file(), 'The application has no localization catalog'
+
+format_specifier = re.compile(r'%(?:(\d+)\$)?[-+ #0]*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:hh|ll|[hljztL])?([@diuoxXfFeEgGaAcCsSp%])')
+cjk_latin_space = re.compile(r'[\u3400-\u9fff][ \u00a0]+[A-Za-z0-9]|[A-Za-z0-9][ \u00a0]+[\u3400-\u9fff]')
+
+
+def arguments(text):
+    result = collections.Counter()
+    index = 0
+    for match in format_specifier.finditer(text):
+        if match[2] == '%':
+            continue
+        index += 1
+        # Keep the length modifier: %lu and %u have different argument types.
+        spec = re.sub(r'^%\d+\$', '%', match[0])
+        result[(int(match[1]) if match[1] else index, spec)] += 1
+    return result
+
+
+with tempfile.TemporaryDirectory(prefix='vim-localization-') as work:
+    contents = Path(work) / 'LocalizationTests.app' / 'Contents'
+    resources = contents / 'Resources'
+    executable = contents / 'MacOS' / 'LocalizationTests'
+    executable.parent.mkdir(parents=True)
+    resources.mkdir()
+    (contents / 'Info.plist').write_bytes(plistlib.dumps({
+        'CFBundleExecutable': executable.name,
+        'CFBundleIdentifier': 'com.virtualintelmac.localization-tests',
+        'CFBundlePackageType': 'APPL',
+        'CFBundleDevelopmentRegion': 'en',
+    }))
+    for name in ('Localizable', 'InfoPlist', 'InstallerProgress'):
+        path = app_source / (name + '.xcstrings')
+        document = json.loads(path.read_text())
+        assert document['sourceLanguage'] == 'en'
+        for key, entry in document['strings'].items():
+            assert not re.match(r'^v\d+\.', key), f'{name}: release-specific translation key {key}'
+            if entry.get('shouldTranslate') is False:
+                continue
+            english = entry['localizations']['en']['stringUnit']['value']
+            chinese = entry['localizations']['zh-Hans']['stringUnit']['value']
+            assert english and chinese, f'{name}: empty translation for {key}'
+            assert not cjk_latin_space.search(chinese), f'{name}: manual CJK/Latin spacing in {key}'
+            assert arguments(english) == arguments(chinese), f'{name}: incompatible format arguments for {key}'
+        subprocess.run(['xcrun', 'xcstringstool', 'compile', str(path),
+                        '--output-directory', str(resources)], check=True)
+    entries = json.loads(catalog.read_text())['strings']
+    # All native host-worker progress copy must have a translation. This is
+    # a source coverage test only; unknown runtime phases still display their
+    # original title and never interrupt installation.
+    progress_entries = json.loads((app_source / 'InstallerProgress.xcstrings').read_text())['strings']
+    worker = (source / 'tools/HostInstall/install-worker.m').read_text()
+    for title in re.findall(r'@"([^"\n]*…)"', worker):
+        assert title in progress_entries, f'Missing native installer progress: {title}'
+    guest_labels = (app_source / 'VIMGuestSetupLabels.h').read_text()
+    label_names = set(re.findall(r'@"((?:[^"\\]|\\.)*)":VIMLocalized', guest_labels))
+    guest_ui = (source / 'tools/guest-progress.m').read_text()
+    for title in re.findall(r'\[self text:@"((?:[^"\\]|\\.)*)"\]', guest_ui):
+        assert title in label_names, f'Missing standalone guest UI label: {title}'
+    for path in app_source.glob('*.[mh]'):
+        code = '\n'.join(line for line in path.read_text().splitlines() if not line.startswith('#define VIMLocalized'))
+        calls = re.findall(r'VIMLocalized\(@"([^"\n]+)",\s*@"((?:[^"\\]|\\.)*)"\)', code)
+        assert len(calls) == len(re.findall(r'\bVIMLocalized\(', code)), f'{path.name}: localization needs literal keys and fallbacks'
+        assert not re.search(r'[\w)\]]\[\s*VIMLocalized\(', code), f'{path.name}: localized dictionary subscript'
+        assert not re.search(r'(?:@\{|,)\s*VIMLocalized\(@"[^"\n]+",\s*@"(?:[^"\\]|\\.)*"\)\s*:', code), f'{path.name}: localized dictionary key'
+        for key, fallback in calls:
+            assert key in entries, f'{path.name}: missing key {key}'
+            assert json.loads('"' + fallback + '"') == entries[key]['localizations']['en']['stringUnit']['value'], f'{path.name}: fallback differs for {key}'
+    # Visible text must come from the catalog. Catch English hard-coded into
+    # titles, labels, alerts, menus, tooltips and error descriptions, which
+    # the key checks above never see. Allow only text that is deliberately
+    # the same in every language or never shown in the app's UI.
+    literal = r'@"((?:[^"\\\n]|\\.)*[A-Za-z]{2}(?:[^"\\\n]|\\.)*)"'
+    hard_coded_ui = (
+        re.compile(r'\.(?:title|stringValue|messageText|informativeText|placeholderString|toolTip|label|paletteLabel|'
+                   r'accessibilityLabel|accessibilityTitle)\s*=\s*(?:\[NSString\s+(?:stringWithFormat|localizedStringWithFormat):\s*)?' + literal),
+        re.compile(r'\b(?:addButtonWithTitle|labelWithString|wrappingLabelWithString|checkboxWithTitle|radioButtonWithTitle|'
+                   r'buttonWithTitle|addItemWithTitle|insertItemWithTitle|initWithTitle|setTitle|setStringValue|setToolTip|'
+                   r'setMessageText|setInformativeText|setPlaceholderString)\s*:\s*' + literal),
+        re.compile(r'addItemsWithTitles\s*:\s*@\[\s*' + literal),
+        re.compile(r'\bNSLocalized(?:Description|RecoverySuggestion|FailureReason)(?:ErrorKey|Key)\s*:\s*' + literal),
+        re.compile(r'\b(?:[A-Z]\w*Error|Fail)\(\s*(?:error\s*,\s*)?@"([A-Z][a-z]+ (?:[^"\\\n]|\\.)*)"'),
+    )
+    same_in_every_language = {
+        'MB', 'GB', 'OpenGL:',                      # units and product names
+        'Control–Option', 'Command–Option',          # macOS shows key names in English
+        '-v debug=0x100',                            # example boot arguments
+        'true',                                      # installer XML values, not UI
+    }
+    never_in_app_ui = {
+        # Behind VIMEnablePerformanceHUD.
+        r'Display: %lu FPS%@\n%lux%lu (%.0f×) · %@%@', r'GPU: %@\n%@ · %@',
+        # Replies to automation commands.
+        'The selected USB device contains the app or a virtual Mac library.',
+        'Explicit normal-unmount confirmation is required.', 'This virtual Mac has stopped.',
+        # Developer-only modes and internal invariants.
+        'Headless OpenGL development requires an installed Mojave guest and an absolute QEMU executable path.',
+        'Installer assembly must run on a background worker.', 'Media preparation must run on a background worker.',
+    }
+    hard_coded = []
+    for path in sorted(app_source.glob('*.[mh]')):
+        for number, line in enumerate(path.read_text().splitlines(), 1):
+            if line.lstrip().startswith('//'):
+                continue
+            for pattern in hard_coded_ui:
+                for match in pattern.finditer(line):
+                    text = match[1]
+                    # Command-line usage errors are printed to Terminal.
+                    if text in same_in_every_language or text in never_in_app_ui or text.startswith('--'):
+                        continue
+                    hard_coded.append(f'{path.name}:{number}: {text}')
+    assert not hard_coded, 'Hard-coded UI text needs VIMLocalized:\n' + '\n'.join(hard_coded)
+    session_code = (app_source / 'VIMSession.m').read_text()
+    assert not re.search(r'(?:isEqual(?:ToString)?|containsString|containsObject|hasPrefix|hasSuffix|rangeOfString):\s*VIMLocalized\(', session_code), 'Session protocol parsing depends on translated display text'
+    # Every visible Base menu title needs a Chinese translation, including
+    # AppKit-provided submenus retained by the application.
+    base = ET.parse(app_source / 'Base.lproj' / 'MainMenu.xib')
+    translated_menu = app_source / 'zh-Hans.lproj' / 'MainMenu.strings'
+    menu_values = plistlib.loads(subprocess.check_output(['plutil', '-convert', 'xml1', '-o', '-', str(translated_menu)]))
+    for element in base.iter():
+        if element.tag in ('menu', 'menuItem') and element.get('title'):
+            assert element.get('id') + '.title' in menu_values, f'Missing XIB menu: {element.get("title")}'
+    if options.derived_data:
+        product = options.derived_data / 'Build/Products' / options.configuration / 'Virtual Intel Mac.app'
+        info = plistlib.loads((product / 'Contents/Info.plist').read_bytes())
+        assert info['CFBundleDevelopmentRegion'] == 'en'
+        assert info['NSMicrophoneUsageDescription'] and info['NSRemovableVolumesUsageDescription']
+        for language in ('en', 'zh-Hans'):
+            localized = product / 'Contents/Resources' / (language + '.lproj')
+            assert (localized / 'Localizable.strings').is_file(), f'Missing packaged {language} strings'
+            assert (localized / 'InfoPlist.strings').is_file(), f'Missing packaged {language} permissions'
+            assert (localized / 'InstallerProgress.strings').is_file(), f'Missing packaged {language} installer progress'
+        for directory in (product / 'Contents/Resources').glob('*.lproj'):
+            shutil.copytree(directory, resources / directory.name, dirs_exist_ok=True)
+    subprocess.run(['xcrun', 'clang', '-fobjc-arc', '-fmodules', '-framework', 'Cocoa',
+                    '-I', str(app_source), str(source / 'probes/localization-tests.m'),
+                    '-o', str(executable)], check=True)
+    for language, expected in (('en', 'en'), ('zh-Hans', 'zh-Hans'),
+                               ('zh-CN', 'zh-Hans'), ('zh_CN', 'zh-Hans'), ('fr', 'fr')):
+        subprocess.run([str(executable), '-AppleLanguages', f'({language})', expected], check=True)
+    if options.derived_data:
+        import platform
+        objects = options.derived_data / 'Build/Intermediates.noindex/VirtualIntelMac.build' / options.configuration / 'Virtual Intel Mac.build/Objects-normal' / platform.machine()
+        inputs = sorted(str(path) for path in objects.glob('*.o') if path.name != 'main.o')
+        assert inputs, 'Missing production objects; build the app first'
+        integration = executable.with_name('LocalizationIntegrationTests')
+        subprocess.run(['xcrun', 'clang', '-fobjc-arc', '-fmodules', '-framework', 'Cocoa', '-lbsm',
+                        '-I', str(app_source), str(source / 'probes/localization-integration-tests.m'),
+                        *inputs, '-o', str(integration)], check=True)
+        for language in ('en', 'zh-Hans'):
+            subprocess.run([str(integration), '-AppleLanguages', f'({language})', work, language], check=True)
+print('Localization checks passed: translations, formats, XIB coverage, language selection and stable identifiers.')

@@ -1,0 +1,27 @@
+# SnowBridge
+
+Paravirtual OpenGL + OpenCL for Mac OS X 10.6 / 10.7 guests in stock-ish QEMU/KVM on Linux.
+Ported from Virtual Intel Mac (VIM, MIT, `third_party/vim`), whose host side only runs on macOS.
+
+    guest app / WindowServer / Core Image
+      -> replacement GLEngine (gli* ABI)  +  libVIMPassthroughOpenGL.dylib      [VIM prebuilt, unmodified]
+      -> replacement OpenCL.framework (client)                                  [built by us, guest toolchain]
+      -> VMsvga2.kext + VMsvga2Accel.kext (PCI 15ad:0405), requests in VRAM     [VIM prebuilt, unmodified]
+      -> QEMU device `vmware-svga` + passthrough bridge                         [src/device, port of VIM's device]
+      -> dlopen(libsnowbridge-host.so), VIMPassthroughOpenGLInprocessGetAPI     [ABI 2, byte stream]
+      -> VIM executor compiled for Linux on a compat layer (CGL/IOSurface/CF/mach -> EGL/GL/POSIX)  [src/host]
+           first message VIM_CL_HELLO => OpenCL executor over the host ICD      [src/host/cl + third_party/.../PassthroughOpenCL]
+
+## Contracts
+- The guest wire format is FIXED: guest binaries are prebuilt. Never change wire structs/opcodes on the host only.
+- Device <-> executor: `third_party/vim/vendor/qemu/include/hw/display/vim-passthrough-opengl-inprocess.h`, unchanged.
+  Library path comes from the device/env `VIM_PASSTHROUGH_OPENGL_INPROCESS_LIBRARY`; build output `.build/host/libsnowbridge-host.so`.
+- Generated wire headers come from `third_party/vim/prebuilt/PassthroughOpenGL/common/host-wire.tar.xz`.
+- Prefer a compat layer over editing third_party. Unavoidable edits there: minimal, `#ifdef __linux__` / `SNOWBRIDGE`.
+- Host GL is vendor neutral: NVIDIA 4.6 compat via EGL surfaceless/device is primary, Mesa radeonsi must also work.
+- GL errors must be reported, not hidden; do not fake capabilities the host lacks.
+- Zero-copy (guest RAM/VRAM import by the executor) is phase 2. Phase 1 uses the bounded stream/scatter path.
+
+## Images
+`guest/images/base/*.qcow2` are READ-ONLY base images. Always work on a qcow2 overlay
+(`qemu-img create -f qcow2 -b base/sl.qcow2 -F qcow2 X.qcow2`). ~/Projects/KiloScale is read-only reference: never write there.
