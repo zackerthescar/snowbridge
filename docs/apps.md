@@ -169,6 +169,27 @@ Same camera and frame count in every run (OpenArena demo088-test1, 3398 frames; 
 * **Stale pixels across processes (HEAD bcdac3e, SL):** after a game is killed, a new GL window that only calls
   flushBuffer shows earlier processes' frames, up to a complete readable full-screen frame
   (tests/guest-gl/nodraw.py; guest/work/apps/leak-nodraw-*.png). Zero-initialised textures/buffers do not cover it.
-* OpenArena SIGTERM self-deadlock: a handler calling GL during glReadPixels hangs on our library, while Apple's software
-  GL survives it (tests/guest-gl/sigreent.c). The client's connection lock is not recursive.
+* OpenArena SIGTERM self-deadlock: fixed by a binary patch that is proposed below, not yet installed by anything.
 * SL 10.6.3 panicked once at boot (spinlock timeout); `device` traced it to the slto_us boot-arg (fixed in 9b58698).
+
+## OpenArena SIGTERM deadlock: proposed guest patch (guest/toolchain/patch-gl-reentrant-lock.py)
+A handler calling GL while the same thread is inside a GL call relocks the client's connection lock and hangs; Apple's
+software GL survives it (tests/guest-gl/sigreent.c, `./sigreent gpu quit`).
+* Rebuilding VIM's client is not practical: its generators need the 10.9 SDK's 974-slot gliDispatch.h, and the shipped
+  wire archive holds only the host-side generated files.
+* **A recursive lock is wrong:** the nested request went onto the busy connection and the SL guest kernel panicked
+  (pmap_flush_tlbs timeout, thread sigreent; guest/work/apps/sl-panic-recursive-lock.png). That a guest process can get
+  there is a robustness question for the kext/device path, not only for this patch.
+* The patch makes connection->lock error-checking and, on EDEADLK, marks the connection dead so the nested calls are
+  dropped. 30 call sites + 1 init per slice, stubs in unused padding, SHA-256 guard for the SL and Lion dylibs.
+| check (patched library) | SL | Lion |
+|---|---|---|
+| handler calls GL inside glReadPixels and exits, x86_64 + i386 | pass (unpatched: hang) | pass (unpatched: hang) |
+| handler returns, 20 nested calls (x86_64) | returns | returns |
+| glprobe, cltest -g 32/64, cifilters | pass, 36/36, 41/41 | pass, 36/36, 41/41 |
+| `kill -TERM` full-screen OpenArena, 10x | 9 clean, 1 hang | not run |
+| OpenArena timedemo, patched/original/patched/original | 25.1/25.1/25.1/25.1 fps | not run |
+The one remaining OpenArena hang is the game's own: the signal interrupted malloc and its handler called free
+(speex_encoder_destroy). No patch of the GL library fixes that; only kill -9 (or the game) does.
+To adopt: install-payload.py (device) runs the script on libVIMPassthroughOpenGL.dylib before installing it. Not tried:
+code-signature enforcement beyond loading it (both guests load the patched, now mis-signed, file).

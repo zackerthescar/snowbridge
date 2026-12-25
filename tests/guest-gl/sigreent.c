@@ -9,9 +9,14 @@
 #include <unistd.h>
 static volatile int inside, hits, hits_inside;
 static GLuint tex;
-static void handler(int s) { (void)s; if (!inside) return; hits_inside++; glDeleteTextures(1, &tex); glFlush(); hits++; }
+static int quit_in_handler;
+static void handler(int s) {
+    (void)s; if (!inside) return; hits_inside++; glDeleteTextures(1, &tex); glFlush(); glFinish(); hits++;
+    if (quit_in_handler) { write(1, "survived: GL calls from the handler returned; exiting in the handler\n", 68); _exit(0); }   /* ioquake3's shape */
+}
 int main(int argc, char **argv) {
     int gpu = argc > 1 && !strcmp(argv[1], "gpu");
+    quit_in_handler = argc > 2 && !strcmp(argv[2], "quit");
     CGLPixelFormatAttribute a[] = { kCGLPFAAccelerated, 0 }, sw[] = { kCGLPFARendererID, 0x00020400, 0 };
     CGLPixelFormatObj pf; GLint n; CGLContextObj c;
     if (CGLChoosePixelFormat(gpu ? a : sw, &pf, &n) || CGLCreateContext(pf, 0, &c) || CGLSetCurrentContext(c)) return 2;
