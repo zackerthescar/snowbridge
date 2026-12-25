@@ -1,0 +1,186 @@
+diff -ru a/AC/UC/VMsvga22DContext.cpp b/AC/UC/VMsvga22DContext.cpp
+--- a/AC/UC/VMsvga22DContext.cpp	2026-12-24 13:53:07.406689267 -0800
++++ b/AC/UC/VMsvga22DContext.cpp	2026-12-25 09:21:42.669002490 -0800
+@@ -178,6 +178,7 @@
+ IOReturn CLASS::clientClose()
+ {
+ 	TDLog(2, "%s\n", __FUNCTION__);
++    m_direct_closing=true;
+     if (m_direct_lock) IOLockLock(m_direct_lock);
+     bool drained=close_direct_stream();
+     if(drained && restore_deferred_loan()!=kIOReturnSuccess)drained=false;
+@@ -311,7 +312,7 @@
+             if(copyin(request.address,packet+1,request.bytes))error=kIOReturnVMError;
+         } else if (request.action==2 && packet->action!=6 && packet->action!=10 &&
+             memory->readBytes(0,packet+1,request.bytes)!=request.bytes) error=kIOReturnVMError;
+-        if (!error) error=m_provider->directGLTransfer(packet);
++        if (!error) error=m_provider->directGLTransfer(packet,&m_direct_closing);
+         if (!error && packet->result<0) error=kIOReturnIOError;
+         if (!error && request.action!=1 && static_cast<uint32_t>(packet->result)>request.bytes) error=kIOReturnVMError;
+         if (!error && request.action==1){
+@@ -357,7 +358,7 @@
+         packet->token=m_direct_token;packet->bytes=request.send_bytes;
+         packet->reserved=request.receive_bytes;packet->result=-1;
+         memcpy(packet+1,static_cast<VIMGLExchange const*>(input)+1,request.send_bytes);
+-        error=m_provider->directGLTransfer(packet);
++        error=m_provider->directGLTransfer(packet,&m_direct_closing);
+         if(!error && packet->result!=static_cast<int32_t>(request.receive_bytes))error=kIOReturnIOError;
+         if(!error)memcpy(output,packet+1,request.receive_bytes);
+     }
+@@ -444,7 +445,7 @@
+         if(copyin(input_address+sizeof(request),packet+1,request.send_bytes))
+             error=kIOReturnVMError;
+         else {
+-            error=m_provider->directGLTransfer(packet);
++            error=m_provider->directGLTransfer(packet,&m_direct_closing);
+             if(!error && packet->result!=static_cast<int32_t>(request.receive_bytes))error=kIOReturnIOError;
+             if(!error && copyout(packet+1,output_address,request.receive_bytes))
+                 error=kIOReturnVMError;
+@@ -494,6 +495,7 @@
+ 	m_scatter_count=m_scatter_bytes=m_scatter_token=m_scatter_serial=m_scatter_capacity=0;
+ 	m_scatter_masked=false;
+ 	m_scatter_upload=false;
++	m_direct_closing = false;
+ 	m_direct_lock = IOLockAlloc();
+ 	if (!m_direct_lock) return false;
+ 	return true;
+diff -ru a/AC/UC/VMsvga22DContext.h b/AC/UC/VMsvga22DContext.h
+--- a/AC/UC/VMsvga22DContext.h	2026-12-24 13:53:07.406689267 -0800
++++ b/AC/UC/VMsvga22DContext.h	2026-12-25 09:21:42.668403394 -0800
+@@ -106,6 +106,7 @@
+ 	IOExternalMethod* getTargetAndMethodForIndex(IOService** targetP, UInt32 index);
+ 	IOExternalTrap* getTargetAndTrapForIndex(IOService** targetP, UInt32 index);
+ 	IOReturn clientClose();
++	volatile bool m_direct_closing;	// SnowBridge: ends a pending stream wait so teardown can take m_direct_lock
+ 	void free();
+ #if 0
+ 	IOReturn clientMemoryForType(UInt32 type, IOOptionBits* options, IOMemoryDescriptor** memory);
+diff -ru a/AC/UC/VMsvga22DScatter.inc b/AC/UC/VMsvga22DScatter.inc
+--- a/AC/UC/VMsvga22DScatter.inc	2026-12-24 13:53:07.406689267 -0800
++++ b/AC/UC/VMsvga22DScatter.inc	2026-12-25 09:21:42.669298478 -0800
+@@ -155,7 +155,7 @@
+         bzero(packet,sizeof(*packet));packet->magic=VIM_GL_MAGIC;packet->action=2;
+         packet->token=m_direct_token;packet->bytes=upload.prefix_bytes;packet->result=-1;
+         memcpy(packet+1,static_cast<const char*>(input)+sizeof(request)+sizeof(upload),upload.prefix_bytes);
+-        error=m_provider->directGLTransfer(packet);
++        error=m_provider->directGLTransfer(packet,&m_direct_closing);
+         if(!error && packet->result!=static_cast<int32_t>(upload.prefix_bytes))error=kIOReturnIOError;
+         VIMGLScatterResult sent={0,0};
+         if(!error) {
+@@ -285,7 +285,7 @@
+             if (remaining) { error=kIOReturnBadArgument;break; }
+             bzero(packet,sizeof(*packet));packet->magic=VIM_GL_MAGIC;packet->action=10;packet->token=m_direct_token;
+             packet->bytes=bytes;packet->reserved=count;packet->result=-1;
+-            error=m_provider->directGLTransfer(packet);
++            error=m_provider->directGLTransfer(packet,&m_direct_closing);
+             if (!error && packet->result!=static_cast<int32_t>(bytes))error=kIOReturnIOError;
+             if (!error)sent+=bytes;
+         }
+@@ -301,7 +301,7 @@
+             VIMGLScatterSegment* target=reinterpret_cast<VIMGLScatterSegment*>(packet+1);
+             for (uint32_t i=0;i<m_scatter_count;++i) { target[i].offset=static_cast<uint32_t>(source[i].address);target[i].bytes=source[i].bytes; }
+         }
+-        error=m_provider->directGLTransfer(packet);
++        error=m_provider->directGLTransfer(packet,&m_direct_closing);
+         if (!error && packet->result!=static_cast<int32_t>(m_scatter_bytes))error=kIOReturnIOError;
+         if (!error) { result.count=packet->result;result.token=m_scatter_token; }
+     }
+diff -ru a/AC/VMsvga2Accel.cpp b/AC/VMsvga2Accel.cpp
+--- a/AC/VMsvga2Accel.cpp	2026-12-24 13:53:07.406689267 -0800
++++ b/AC/VMsvga2Accel.cpp	2026-12-25 12:26:59.633308703 -0800
+@@ -50,6 +50,19 @@
+ #include "../vminclude/vim_gl_surface_service.h"
+ #include "../vminclude/vim_backing_notify_kernel.h"
+ 
++/* SnowBridge asynchronous stream waits; values shared with the QEMU device */
++#include <IOKit/IOLib.h>
++#include <sys/proc.h>
++#include <sys/signal.h>
++#define SB_GL_ASYNC_CAPABILITIES_REGISTER 0x101aU
++#define SB_GL_ASYNC_MAGIC 0x53424153U
++#define SB_GL_ASYNC 0x40000000U
++#define SB_GL_FETCH 0x20000000U
++#define SB_GL_ABORT 0x10000000U
++#define SB_GL_PENDING (static_cast<int32_t>(0x80000001U))
++/* stream ops that can wait for the GPU: write, read, close, direct read/write, scatter, row upload, exchange */
++#define SB_GL_ASYNC_ACTIONS ((1U<<2)|(1U<<3)|(1U<<4)|(1U<<5)|(1U<<6)|(1U<<7)|(1U<<8)|(1U<<10)|(1U<<11)|(1U<<13))
++
+ #define CLASS VMsvga2Accel
+ #define super IOAccelerator
+ OSDefineMetaClassAndStructors(VMsvga2Accel, IOAccelerator);
+@@ -556,6 +569,7 @@
+ 	m_direct_command_copy_limit = 65536;
+ 	m_direct_gl_doorbell_supported = 0;m_direct_gl_doorbell_enabled = 1;
+ 	m_direct_gl_parallel_doorbell_enabled = 1;
++	m_direct_gl_async = 0;
+ 	m_backing_notify_lock=0;m_backing_access_lock=0;m_backing_notify_buffer=0;m_backing_notify_token=0;m_backing_notify_serial=0;
+ 	m_backing_notify_registered=m_backing_notify_failed=false;bzero(m_backing_notify_jobs,sizeof(m_backing_notify_jobs));
+ 	bzero(&m_backing_access,sizeof(m_backing_access));
+@@ -841,6 +855,7 @@
+     bool available=m_svga->ReadReg(VIM_GL_REGISTER)==VIM_GL_MAGIC;
+     m_direct_gl_doorbell_supported=available &&
+         m_svga->ReadReg(VIM_GL_DOORBELL_CAPABILITIES_REGISTER)==VIM_GL_DOORBELL_MAGIC;
++    m_direct_gl_async=available && m_svga->ReadReg(SB_GL_ASYNC_CAPABILITIES_REGISTER)==SB_GL_ASYNC_MAGIC;
+     m_framebuffer->unlockDevice();
+     // GL enumeration can precede the first CGS surface user client, which
+     // previously was the only caller initializing the VRAM allocator.
+@@ -930,9 +945,36 @@
+     if (!address || !size) return false;
+     *base=address;*length=size<getVRAMSize()?size:getVRAMSize();return true;
+ }
+-IOReturn CLASS::directGLTransfer(void* buffer)
++IOReturn CLASS::directGLTransfer(void* buffer, volatile bool const* cancel)
+ {
+     if (!buffer || !m_framebuffer || !m_svga) return kIOReturnNoDevice;
++    /* SnowBridge (DESIGN.md "Asynchronous stream waits"): a vCPU inside the doorbell exit answers no IPIs, so an op
++     * that waits for the GPU must not stay there. Opt in; the device returns PENDING after its budget and we sleep.
++     * Nothing global is locked here: only the caller's packet lock is held. */
++    VIMGLDevicePacket* packet=static_cast<VIMGLDevicePacket*>(buffer);
++    uint32_t const action=packet->action;
++    bool const async=m_direct_gl_async && action<16U && ((1U<<action)&SB_GL_ASYNC_ACTIONS);
++    if (!async) return ringDirectGL(buffer);
++    packet->action=action|SB_GL_ASYNC;
++    IOReturn error=ringDirectGL(buffer);
++    unsigned delay=1U,waited=0U,spun=0U;
++    while (!error && packet->result==SB_GL_PENDING) {
++        /* A busy wait here is guest code with interrupts and preemption on: IPIs are answered.  It avoids adding the
++         * 1 ms sleep granularity to ops of a few ms (a full frame readback); longer waits sleep. */
++        if (spun<8000U) { IODelay(100);spun+=100U; }
++        else { IOSleep(delay);waited+=delay;if (waited>=50U && delay<4U) delay*=2U; }
++        /* the client is closing, or the process was killed: drop the host wait, the stream is lost.  Never for a
++         * close (action 4): its answer is the promise that the GPU no longer touches the client's memory. */
++        bool const abort=action!=4U && ((cancel && *cancel) || proc_issignal(proc_selfpid(), sigmask(SIGKILL)));
++        packet->action=action|SB_GL_ASYNC|SB_GL_FETCH|(abort?SB_GL_ABORT:0U);
++        error=ringDirectGL(buffer);
++        if (abort) { packet->result=-1;break; }
++    }
++    packet->action=action;
++    return error;
++}
++IOReturn CLASS::ringDirectGL(void* buffer)
++{
+     // Every caller owns its packet under an endpoint, service or backing
+     // lock, and retains the provider through the synchronous transfer. This
+     // dedicated port never reads/writes the shared register-index latch or
+diff -ru a/AC/VMsvga2Accel.h b/AC/VMsvga2Accel.h
+--- a/AC/VMsvga2Accel.h	2026-12-24 13:53:07.406689267 -0800
++++ b/AC/VMsvga2Accel.h	2026-12-25 09:21:42.668028117 -0800
+@@ -73,6 +73,7 @@
+ 	volatile uint32_t m_direct_ram_bulk_upload_enabled;
+ 	volatile uint32_t m_direct_command_copy_limit; // Same-boot bounded-write comparison; no associated data.
+ 	volatile uint32_t m_direct_gl_doorbell_supported,m_direct_gl_doorbell_enabled;
++	volatile uint32_t m_direct_gl_async; // SnowBridge: device can finish a long stream op on a host thread
+ 	volatile uint32_t m_direct_gl_parallel_doorbell_enabled; // research A/B; packet owners still serialize their own stream
+ 	IOLock* m_backing_notify_lock;
+ 	IOLock* m_backing_access_lock; // metadata only; never held across device/native I/O
+@@ -197,7 +198,9 @@
+ 	uint32_t directGLCommandCopyLimit() const { return m_direct_command_copy_limit; }
+ 	bool directGLVRAMRange(uint64_t*,uint64_t*) const;
+ 	bool directGLReadOffset(IOMemoryDescriptor*,IOByteCount,uint32_t*) const;
+-	IOReturn directGLTransfer(void* buffer);
++	/* SnowBridge: while the device reports a long stream op as pending this sleeps; *cancel abandons the wait */
++	IOReturn directGLTransfer(void* buffer, volatile bool const* cancel = 0);
++	IOReturn ringDirectGL(void* buffer);
+ 	IOReturn directVRAMDirty(uint64_t,uint64_t);
+ 	IOReturn directRAMDirty(uint64_t const*,uint32_t);
+ 	IOReturn holdGPUSurface(uint64_t const*,uint64_t,uint64_t,uint32_t,uint32_t,uint32_t*,uint64_t epoch=0);

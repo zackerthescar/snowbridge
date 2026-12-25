@@ -13,7 +13,7 @@ import argparse, hashlib, os, plistlib, re, shlex, shutil, subprocess, sys
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 VENDORED = SRC = os.path.join(ROOT, "third_party/vim/vendor/source/VMsvga2")
-PATCH = os.path.join(ROOT, "guest/kext/zero-on-alloc.patch")
+PATCHES = [os.path.join(ROOT, "guest/kext", p) for p in ("zero-on-alloc.patch", "async-wait.patch")]
 TC = os.environ.get("SB_TOOLCHAIN") or os.path.join(ROOT, ".build/toolchain")
 SDK = os.path.join(TC, "sdk/MacOSX10.6.sdk")
 LD = os.path.join(TC, "build/ld64/src/ld/ld")
@@ -65,8 +65,9 @@ def build(osname, out, pristine):
         shutil.rmtree(tree, ignore_errors=True)
         shutil.copytree(VENDORED, SRC)
         os.symlink(os.path.join(ROOT, "third_party/vim/probes"), os.path.join(tree, "probes"))
-        subprocess.run(["patch", "-p1", "--no-backup-if-mismatch", "-d", SRC, "-i", PATCH], check=True,
-                       stdout=subprocess.DEVNULL)
+        for patch in PATCHES:
+            subprocess.run(["patch", "-p1", "--no-backup-if-mismatch", "-d", SRC, "-i", patch], check=True,
+                           stdout=subprocess.DEVNULL)
     objects = parse_pbx(open(os.path.join(SRC, "VMsvga2.xcodeproj/project.pbxproj")).read().split("\n", 1)[1])["objects"]
     parents = {c: k for k, v in objects.items() if v.get("isa") == "PBXGroup" for c in v.get("children", [])}
     def path(key):
@@ -119,9 +120,9 @@ def build(osname, out, pristine):
     identifier = config["MODULE_NAME"]
     # visible in kextstat, so a guest shows which build it loaded: VIM's prebuilt 1.2.5, ours 1.2.6 pristine / 1.2.7 patched
     module_version = config.get("CURRENT_PROJECT_VERSION", "1.2.5")
-    # visible in kextstat, so a guest shows which build it loaded: VIM's prebuilt 1.2.5, ours 1.2.6 pristine / 1.2.7
+    # visible in kextstat, so a guest shows which build it loaded: VIM's prebuilt 1.2.5, ours 1.2.6 pristine / 1.2.8
     # patched.  Only the bundle's own version: the same variable also names the required VMsvga2 version.
-    bundle_version = "1.2.6" if pristine else "1.2.7"
+    bundle_version = "1.2.6" if pristine else "1.2.8"
     module = os.path.join(work, "module.c")
     open(module, "w").write(
         "#include <mach/kmod.h>\nextern kern_return_t _start(kmod_info_t *,void *);\n"
@@ -153,7 +154,7 @@ def build(osname, out, pristine):
                "Compiler": subprocess.check_output(["clang", "--version"], text=True).splitlines()[0],
                "Sources": {os.path.relpath(p, ROOT): digest(p) for p in sorted(
                    os.path.join(d, f) for d, _, fs in os.walk(VENDORED) for f in fs)},
-               "Patch": {} if pristine else {"File": os.path.relpath(PATCH, ROOT), "SHA256": digest(PATCH)},
+               "Patches": {} if pristine else {os.path.relpath(p, ROOT): digest(p) for p in PATCHES},
                "Files": {TARGET + ".kext/Contents/MacOS/" + TARGET: digest(exe)}}
     open(os.path.join(base, "BuildReceipt.plist"), "wb").write(plistlib.dumps(receipt))
     print("built", exe)

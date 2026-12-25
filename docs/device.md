@@ -146,3 +146,27 @@ clean exits; Chess and menu bar correct.
 (`--no-patch` to opt out; unknown input => VIM's original + warning). Default disks updated (rollback:
 `guest/work/rollback/*.pre-gllockpatch`); `tests/device/disk-update.py`: glprobe, `sigreent gpu quit` survives (SL, Lion).
 Lesson: the kext's version variable also names its required `VMsvga2` version; change only `CFBundleVersion`.
+
+## Asynchronous stream waits (DESIGN.md)
+A stream op that waits for the GPU no longer holds a vCPU. Pieces:
+* Capability: register 0x101A reads 0x53424153 when the device (`gl-async=on`, default) and the executor
+  (`SBStreamWait`) support it. VIM's prebuilt kext ignores it (synchronous as before).
+* Opt-in per op: our kext sets 0x40000000 in the packet's action for stream ops (2,3,5,6,7,8,10,11,13). The device waits
+  on the vCPU for `gl-sync-budget-us` (default 2000), then stages the rest in host memory, finishes it on its own thread
+  and answers PENDING (0x80000001). That thread only touches its job and the stream.
+* The kext sleeps 1 ms (up to 4 ms after ~50 ms) holding only its client's packet lock, then resubmits with FETCH
+  (0x20000000); the device answers immediately and, when done, copies to guest memory under the BQL after revalidating.
+  A closing client or a pending SIGKILL adds ABORT (0x10000000): the host wait is cancelled and the stream dropped.
+  No interrupt (VIM's framebuffer kext only wires it for backing notifications, which Linux lacks).
+* Stats: QOM `x-gl-async-pending` on the device. Kext: `guest/kext/async-wait.patch`.
+Test: `tests/device/async-test.py sl|lion` (SMP=2, tests/guest-gl/longwork with a munmap/fork thread, `kill -9` during a
+20 s kernel). A/B and budget: `tests/device/async-ab.py`, `tests/device/glbench.c`.
+
+Review fixes and results (2026-12-25): close (action 4) is also asynchronous (PENDING until the executor drained; an
+aborted wait turns into this drained close); no stream is ever closed on a vCPU or under the BQL (a reaper thread does it;
+kexts that do not poll wait with the BQL released). Caps: 256 MB staged, 64 streams awaiting close. The kext spin-polls
+(`IODelay(100)`, interrupts and preemption on) for the first 8 ms before sleeping, so frame-sized ops do not pay the
+1 ms sleep granularity. SL+Lion: longwork 0.5-20 s no stall, kill -9 0.2 s; `tests/device/close-test.py` (20 s delayed
+void op, destroy / exit / kill -9 / reboot) VM stays live, no panic. A/B before (1.2.7) vs budget 2000, 3 rounds:
+latency median 23 us both; OpenArena 1024x640 35.3 -> 34.8 fps (-1.4 %), 2560x1440 26.7 -> 26.5 (-0.8 %). Sleep-only
+polling had cost -4 % at 1440p; budget 200 us was worse (-4 % at 1024), 4000 equal to 2000.

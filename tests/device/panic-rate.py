@@ -28,8 +28,12 @@ for i in range(N):
         time.sleep(10)
         if time.time() - t0 < 150:
             continue
-        if guest("true") is not None:
-            verdict = "OK"; break
+        r = guest("ls /Library/Logs/DiagnosticReports 2>/dev/null | grep -i panic | grep -v 2026-12-12; "
+                  "kextstat | grep VMsvga2Accel | awk '{print $7}'; sysctl -n hw.ncpu kern.bootargs; uptime")
+        if r is not None:
+            verdict = "PANIC-REPORT" if ".panic" in r else "OK"
+            if i == 0: res.write("# guest: %s\n" % r.replace("\n", " | "))
+            break
     if vm.poll() is not None:
         verdict = "QEMU-EXIT %s" % vm.returncode
     if verdict != "OK":

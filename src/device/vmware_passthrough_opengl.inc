@@ -127,6 +127,234 @@ static void vmsvga_legacy_ram_ready(Notifier *notifier, void *unused)
     }
 }
 #endif
+/* ---- SnowBridge: asynchronous stream waits (DESIGN.md) -------------------------------------------------------------
+ * A kext that understands this sets VIM_GL_ASYNC in the packet's action.  The device then waits for the stream on the
+ * vCPU only for gl-sync-budget-us; after that the rest of the op moves to a host thread with staging in host memory, the
+ * result is VIM_GL_PENDING, and the kext sleeps and resubmits the packet with VIM_GL_FETCH.  The thread touches only the
+ * job and the stream: never guest memory, never device state. */
+#define VIM_GL_ASYNC_CAPABILITIES_REGISTER 0x101au
+#define VIM_GL_ASYNC_MAGIC 0x53424153u
+#define VIM_GL_ASYNC 0x40000000u
+#define VIM_GL_FETCH 0x20000000u
+#define VIM_GL_ABORT 0x10000000u
+#define VIM_GL_PENDING ((int32_t)0x80000001)
+/* Host resources a guest can tie up by abandoning long work: staged bytes, and streams whose close still waits for the
+ * GPU.  Beyond these an op fails (stream cancelled) and new streams are refused. */
+#define SB_STAGING_LIMIT (256u << 20)
+#define SB_CLOSING_LIMIT 64
+static int64_t sb_staged_bytes;    /* atomic */
+static int sb_closing_streams;     /* atomic */
+struct SBKey {                     /* the request a fetch must repeat exactly */
+    uint32_t op, offset, bytes, arg;
+};
+struct SBAsync {
+    QemuMutex lock;
+    int refs;                      /* slot + thread */
+    bool done, orphaned, failed, closing;
+    struct VIMPassthroughOpenGLStream stream;
+    struct SBKey key;
+    uint8_t *out, *in;             /* staged bytes still to write / read by the thread */
+    size_t out_len, in_want, in_got;
+    size_t pre;                    /* bytes already delivered to (or taken from) the guest before the handoff */
+};
+struct SBSync {                    /* per submission, on the vCPU */
+    bool async;
+    int64_t deadline;
+    struct SBKey key;
+    struct SBAsync *handoff;       /* set when the op must continue on a thread */
+    struct SBAsync *fetch;         /* set when completing a finished job; released when the submission returns */
+};
+
+static void sb_async_unref(struct SBAsync *j)
+{
+    if (qatomic_fetch_dec(&j->refs) == 1) {
+        qatomic_sub(&sb_staged_bytes, (int64_t)(j->out_len + j->in_want));
+        qemu_mutex_destroy(&j->lock);
+        g_free(j->out);
+        g_free(j->in);
+        g_free(j);
+    }
+}
+static void sb_sync_cleanup(struct SBSync *sync)
+{
+    if (sync->fetch) {
+        sb_async_unref(sync->fetch);
+    }
+}
+static struct SBAsync *sb_async_alloc(struct VIMPassthroughOpenGLStream stream)
+{
+    struct SBAsync *j = g_new0(struct SBAsync, 1);
+    qemu_mutex_init(&j->lock);
+    j->refs = 1;
+    j->stream = stream;
+    return j;
+}
+/* NULL: over a limit or out of memory; the stream is then cancelled, so the caller's blocking path fails at once */
+static struct SBAsync *sb_async_new(struct VIMPassthroughOpenGLStream stream, size_t out_len, size_t in_want)
+{
+    if (qatomic_read(&sb_staged_bytes) + (int64_t)(out_len + in_want) > SB_STAGING_LIMIT ||
+        qatomic_read(&sb_closing_streams) >= SB_CLOSING_LIMIT) {
+        warn_report_once("PassthroughOpenGL: limit on pending GPU work reached; cancelling a stream");
+        vmsvga_gl_stream_shutdown(stream);
+        return NULL;
+    }
+    struct SBAsync *j = sb_async_alloc(stream);
+    j->out_len = out_len;
+    j->in_want = in_want;
+    qatomic_add(&sb_staged_bytes, (int64_t)(out_len + in_want));
+    j->out = out_len ? g_try_malloc(out_len) : NULL;
+    j->in = in_want ? g_try_malloc(in_want) : NULL;
+    if ((out_len && !j->out) || (in_want && !j->in)) {
+        vmsvga_gl_stream_shutdown(stream);
+        sb_async_unref(j);
+        return NULL;
+    }
+    return j;
+}
+static void *sb_async_thread(void *opaque)
+{
+    struct SBAsync *j = opaque;
+    size_t sent = 0;
+    while (sent < j->out_len) {
+        ssize_t n = vmsvga_gl_stream_write(j->stream, j->out + sent, j->out_len - sent);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            j->failed = true;
+            break;
+        }
+        sent += n;
+    }
+    while (!j->failed && j->in_got < j->in_want) {
+        ssize_t n = vmsvga_gl_stream_read(j->stream, j->in + j->in_got, j->in_want - j->in_got);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            break;
+        }
+        j->in_got += n;
+    }
+    qemu_mutex_lock(&j->lock);
+    bool close_here = j->closing || j->orphaned;
+    if (!close_here) {
+        qatomic_store_release(&j->done, true);
+    }
+    qemu_mutex_unlock(&j->lock);
+    if (close_here) {
+        /* waits until the executor is idle: the GPU no longer touches anything of this stream when done is set */
+        vmsvga_gl_stream_close(j->stream);
+        qatomic_dec(&sb_closing_streams);
+        qatomic_store_release(&j->done, true);
+    }
+    sb_async_unref(j);
+    return NULL;
+}
+static void sb_async_spawn(struct SBAsync *j)
+{
+    QemuThread thread;
+    qatomic_inc(&j->refs);
+    qemu_thread_create(&thread, "sb-gl-wait", sb_async_thread, j, QEMU_THREAD_DETACHED);
+}
+/* Close a stream nobody waits for.  Never on a vCPU or under the BQL: close blocks until the GPU is done. */
+static void sb_close_later(struct VIMPassthroughOpenGLStream stream)
+{
+    if (!vmsvga_gl_stream_valid(stream)) {
+        return;
+    }
+    struct SBAsync *j = sb_async_alloc(stream);
+    j->closing = true;
+    qatomic_inc(&sb_closing_streams);
+    sb_async_spawn(j);
+    sb_async_unref(j);
+}
+/* The guest gives up a job (abort, then reset): cancel the host wait; the stream is closed off this thread. */
+static void sb_async_orphan(struct SBAsync *j)
+{
+    qemu_mutex_lock(&j->lock);
+    bool finished = j->done, closing = j->closing;
+    if (!closing) {
+        j->orphaned = true;
+        if (!finished) {
+            qatomic_inc(&sb_closing_streams);
+            vmsvga_gl_stream_shutdown(j->stream);
+        }
+    }
+    qemu_mutex_unlock(&j->lock);
+    if (!closing && finished) {
+        sb_close_later(j->stream);
+    }
+    sb_async_unref(j);
+}
+/* true: go ahead on this vCPU; false: the budget is spent and the op would block */
+static bool sb_ready(struct SBSync *sync, struct VIMPassthroughOpenGLStream stream, bool for_write, size_t bytes)
+{
+    if (!sync || !sync->async || !stream.memory) {
+        return true;
+    }
+    int64_t left = sync->deadline - qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    return sb_stream_wait(stream.memory, for_write, bytes, left > 0 ? left : 0);
+}
+/* BQL held, slot still current: keep the slot busy and continue the job on its own thread */
+static void sb_async_start(struct vmsvga_state_s *s, unsigned slot, struct SBAsync *j, struct SBKey key)
+{
+    j->key = key;
+    s->passthrough_opengl_clients[slot].async_job = j;
+    s->passthrough_opengl_clients[slot].busy = true;
+    s->passthrough_opengl_async_pending++;
+    sb_async_spawn(j);
+}
+/* Action 4 from a kext that polls: answer PENDING until the executor has really drained the stream. */
+static void sb_async_close(struct vmsvga_state_s *s, unsigned slot, struct SBKey key)
+{
+    struct SBAsync *j = s->passthrough_opengl_clients[slot].async_job;
+    if (!j) {
+        j = sb_async_alloc(s->passthrough_opengl_clients[slot].stream);
+        j->closing = true;
+        qatomic_inc(&sb_closing_streams);
+        sb_async_start(s, slot, j, key);
+    } else {
+        /* an aborted wait still owns the stream: turn it into the close */
+        qemu_mutex_lock(&j->lock);
+        bool finished = j->done;
+        if (!j->closing) {
+            j->closing = true;
+            qatomic_inc(&sb_closing_streams);
+            if (finished) {
+                qatomic_store_release(&j->done, false);
+                qatomic_sub(&sb_staged_bytes, (int64_t)(j->out_len + j->in_want));
+                g_free(j->out);
+                g_free(j->in);
+                j->out = j->in = NULL;
+                j->out_len = j->in_want = j->in_got = 0;
+            } else {
+                vmsvga_gl_stream_shutdown(j->stream);
+            }
+        } else {
+            finished = false;
+        }
+        j->key = key;
+        qemu_mutex_unlock(&j->lock);
+        if (finished) {
+            sb_async_spawn(j);
+        }
+    }
+    s->passthrough_opengl_clients[slot].stream = (struct VIMPassthroughOpenGLStream){ .fd = -1 };
+}
+static void vmsvga_passthrough_opengl_free_exchange(struct vmsvga_state_s *s, unsigned slot);
+/* drop a pending slot entirely: its stream now belongs to the job */
+static void sb_async_abandon(struct vmsvga_state_s *s, unsigned slot)
+{
+    struct SBAsync *j = s->passthrough_opengl_clients[slot].async_job;
+    s->passthrough_opengl_clients[slot].async_job = NULL;
+    s->passthrough_opengl_clients[slot].stream = (struct VIMPassthroughOpenGLStream){ .fd = -1 };
+    s->passthrough_opengl_clients[slot].token = 0;
+    s->passthrough_opengl_clients[slot].busy = false;
+    vmsvga_passthrough_opengl_free_exchange(s, slot);
+    sb_async_orphan(j);
+}
+
 struct vmsvga_gl_segment {
     uint8_t *pointer;
     uint32_t offset, bytes, written;
@@ -174,7 +402,7 @@ static bool vmsvga_passthrough_opengl_wait_end(struct vmsvga_state_s *s,
         s->passthrough_opengl_clients[slot].token == wait.token;
     s->passthrough_opengl_clients[slot].busy = false;
     if (!current) {
-        vmsvga_gl_stream_close(wait.stream);
+        sb_close_later(wait.stream);
         s->passthrough_opengl_clients[slot].stream = (struct VIMPassthroughOpenGLStream){ .fd = -1 };
         vmsvga_passthrough_opengl_free_exchange(s, slot);
     }
@@ -310,7 +538,7 @@ out:
 static int32_t vmsvga_passthrough_opengl_scatter(struct vmsvga_state_s *s, unsigned slot,
                                       uint32_t command, uint32_t bytes, uint32_t count,
                                       bool ram, bool upload, bool masked,
-                                      bool *current)
+                                      bool *current, struct SBSync *sync)
 {
     struct VIMPassthroughOpenGLStream stream = s->passthrough_opengl_clients[slot].stream;
     bool unlocked = s->passthrough_opengl_release_bql && bql_locked();
@@ -379,6 +607,27 @@ static int32_t vmsvga_passthrough_opengl_scatter(struct vmsvga_state_s *s, unsig
          * This is direct DMA, not a second frame-sized staging copy. */
         wait = vmsvga_passthrough_opengl_wait_begin(s, slot);
     }
+    struct SBAsync *fetch = sync->fetch;
+    size_t fetched = 0;
+    if (fetch) {
+        /* The thread did the stream I/O. Upload: nothing left to do. Read-back: skip what was delivered directly. */
+        if (upload) {
+            received = fetch->failed ? fetch->pre : bytes;
+            first = count;
+        } else {
+            size_t skip = fetch->pre;
+            received = fetch->pre;
+            while (skip && first < count) {
+                uint32_t amount = MIN(skip, segments[first].bytes - within);
+                skip -= amount;
+                within += amount;
+                if (within == segments[first].bytes) {
+                    first++;
+                    within = 0;
+                }
+            }
+        }
+    }
     while (first < count) {
         struct iovec vectors[64];
         unsigned nvec = 0;
@@ -395,11 +644,42 @@ static int32_t vmsvga_passthrough_opengl_scatter(struct vmsvga_state_s *s, unsig
                 break;
             }
         }
-        ssize_t n;
-        do {
-            n = upload ? vmsvga_gl_stream_writev(stream, vectors, nvec) :
-                vmsvga_gl_stream_readv(stream, vectors, nvec);
-        } while (n < 0 && errno == EINTR);
+        ssize_t n = 0;
+        if (fetch) {
+            for (unsigned i = 0; i < nvec && fetched < fetch->in_got; i++) {
+                size_t amount = MIN(vectors[i].iov_len, fetch->in_got - fetched);
+                memcpy(vectors[i].iov_base, fetch->in + fetched, amount);
+                fetched += amount;
+                n += amount;
+            }
+        } else {
+            size_t want = 0;
+            for (unsigned i = 0; i < nvec; i++) {
+                want += vectors[i].iov_len;
+            }
+            if (!sb_ready(sync, stream, upload, want)) {
+                /* budget spent: stage the rest and leave */
+                struct SBAsync *j = sb_async_new(stream, upload ? bytes - received : 0,
+                                                 upload ? 0 : bytes - received);
+                if (j) {
+                    j->pre = received;
+                    if (upload) {
+                        size_t done = 0;
+                        for (unsigned i = first; i < count; i++) {
+                            uint32_t skip = i == first ? within : 0;
+                            memcpy(j->out + done, segments[i].pointer + skip, segments[i].bytes - skip);
+                            done += segments[i].bytes - skip;
+                        }
+                    }
+                    sync->handoff = j;
+                    break;
+                }
+            }
+            do {
+                n = upload ? vmsvga_gl_stream_writev(stream, vectors, nvec) :
+                    vmsvga_gl_stream_readv(stream, vectors, nvec);
+            } while (n < 0 && errno == EINTR);
+        }
         if (n <= 0) {
             break;
         }
@@ -424,6 +704,14 @@ static int32_t vmsvga_passthrough_opengl_scatter(struct vmsvga_state_s *s, unsig
     /* Report a prefix on failure too; the kernel rejects incomplete reads
      * and the caller commits possible writes, then abandons this stream. */
     result = received ? received : -1;
+    if (sync->handoff) {
+        if (*current) {
+            sb_async_start(s, slot, sync->handoff, sync->key);
+            result = VIM_GL_PENDING;
+        } else {
+            sb_async_unref(sync->handoff);
+        }
+    }
 out:
     for (unsigned i = 0; i < count; i++) {
         if (segments[i].written && !segments[i].mapped && !segments[i].discard) {
@@ -577,13 +865,17 @@ static void vmsvga_passthrough_opengl_reset(struct vmsvga_state_s *s)
     s->passthrough_opengl_epoch++;
     vmsvga_passthrough_opengl_notify_reset(s);
     for (unsigned i = 0; i < ARRAY_SIZE(s->passthrough_opengl_clients); i++) {
+        if (s->passthrough_opengl_clients[i].async_job) {
+            sb_async_abandon(s, i);
+        }
         if (s->passthrough_opengl_clients[i].token) {
             if (s->passthrough_opengl_clients[i].busy) {
                 /* The unlocked exchange owns this descriptor until it
                  * rejoins the BQL. Wake it; never close/reuse its fd here. */
                 vmsvga_gl_stream_shutdown(s->passthrough_opengl_clients[i].stream);
             } else {
-                vmsvga_gl_stream_close(s->passthrough_opengl_clients[i].stream);
+                vmsvga_gl_stream_shutdown(s->passthrough_opengl_clients[i].stream);
+                sb_close_later(s->passthrough_opengl_clients[i].stream);
                 s->passthrough_opengl_clients[i].stream = (struct VIMPassthroughOpenGLStream){ .fd = -1 };
             }
             s->passthrough_opengl_clients[i].token = 0;
@@ -594,7 +886,7 @@ static void vmsvga_passthrough_opengl_reset(struct vmsvga_state_s *s)
     }
 }
 static void vmsvga_passthrough_opengl_exchange_unlocked(struct vmsvga_state_s *s,
-    unsigned slot, uint32_t offset, uint32_t bytes, uint32_t receive)
+    unsigned slot, uint32_t offset, uint32_t bytes, uint32_t receive, struct SBSync *sync)
 {
     /* Small metadata only. No guest pointer, mapping or mutable header is
      * consulted while unlocked. The guest still waits for its own reply,
@@ -615,7 +907,12 @@ static void vmsvga_passthrough_opengl_exchange_unlocked(struct vmsvga_state_s *s
     memcpy(request, s->vga.vram_ptr + offset + 24, bytes);
     struct vmsvga_gl_wait wait = vmsvga_passthrough_opengl_wait_begin(s, slot);
     uint32_t sent = 0, got = 0;
+    bool pending = false;
     while (sent < bytes) {
+        if (!sb_ready(sync, stream, true, bytes - sent)) {
+            pending = true;
+            break;
+        }
         ssize_t n = vmsvga_gl_stream_write(stream, request + sent, bytes - sent);
         if (n < 0 && errno == EINTR) {
             continue;
@@ -625,7 +922,11 @@ static void vmsvga_passthrough_opengl_exchange_unlocked(struct vmsvga_state_s *s
         }
         sent += n;
     }
-    while (sent == bytes && got < receive) {
+    while (!pending && sent == bytes && got < receive) {
+        if (!sb_ready(sync, stream, false, receive - got)) {
+            pending = true;
+            break;
+        }
         ssize_t n = vmsvga_gl_stream_read(stream, response + got, receive - got);
         if (n < 0 && errno == EINTR) {
             continue;
@@ -635,7 +936,27 @@ static void vmsvga_passthrough_opengl_exchange_unlocked(struct vmsvga_state_s *s
         }
         got += n;
     }
+    struct SBAsync *j = NULL;
+    if (pending) {
+        j = sb_async_new(stream, bytes - sent, receive);
+        if (j) {
+            if (bytes > sent) {
+                memcpy(j->out, request + sent, bytes - sent);
+            }
+            memcpy(j->in, response, got);
+            j->in_got = got;
+        }
+    }
     bool current = vmsvga_passthrough_opengl_wait_end(s, slot, wait);
+    if (j) {
+        if (current) {
+            sb_async_start(s, slot, j, sync->key);
+            stl_le_p(s->vga.vram_ptr + offset + 16, VIM_GL_PENDING);
+        } else {
+            sb_async_unref(j);
+        }
+        return;
+    }
     if (current && got == receive) {
         memcpy(s->vga.vram_ptr + offset + 24, response, receive);
         stl_le_p(s->vga.vram_ptr + offset + 16, got);
@@ -644,7 +965,7 @@ static void vmsvga_passthrough_opengl_exchange_unlocked(struct vmsvga_state_s *s
          * owns no result in the new guest generation and cannot publish into
          * its control buffer. The descriptor was retained while busy. */
         if (current) {
-            vmsvga_gl_stream_close(stream);
+            sb_close_later(stream);
             s->passthrough_opengl_clients[slot].stream = (struct VIMPassthroughOpenGLStream){ .fd = -1 };
             s->passthrough_opengl_clients[slot].token = 0;
             vmsvga_passthrough_opengl_free_exchange(s, slot);
@@ -660,6 +981,15 @@ static void vmsvga_passthrough_opengl(struct vmsvga_state_s *s, uint32_t offset)
     uint8_t *p = s->vga.vram_ptr + offset;
     uint32_t op = ldl_le_p(p + 4), token = ldl_le_p(p + 8);
     uint32_t bytes = ldl_le_p(p + 12);
+    uint32_t flags = op & (VIM_GL_ASYNC | VIM_GL_FETCH | VIM_GL_ABORT);
+    op &= ~flags;
+    struct SBSync sync __attribute__((cleanup(sb_sync_cleanup))) = {
+        .key = { .op = op, .offset = offset, .bytes = bytes, .arg = ldl_le_p(p + 20) },
+        .async = (flags & VIM_GL_ASYNC) && sb_stream_wait && s->passthrough_opengl_release_bql && bql_locked(),
+    };
+    if (sync.async) {
+        sync.deadline = qemu_clock_get_ns(QEMU_CLOCK_REALTIME) + (int64_t)s->passthrough_opengl_budget_us * 1000;
+    }
     stl_le_p(p + 16, (uint32_t)-1);
     if (ldl_le_p(p) != VIM_GL_MAGIC ||
         (op != 7 && op != 8 && op != 9 && op != 10 && op != 11 && op != 12 && op != 16 &&
@@ -707,7 +1037,7 @@ static void vmsvga_passthrough_opengl(struct vmsvga_state_s *s, uint32_t offset)
             break;
         }
     }
-    if (op == 1 && !token && !bytes) {
+    if (op == 1 && !token && !bytes && qatomic_read(&sb_closing_streams) < SB_CLOSING_LIMIT) {
         for (slot = 0; slot < ARRAY_SIZE(s->passthrough_opengl_clients); slot++) {
             if (!s->passthrough_opengl_clients[slot].token && !s->passthrough_opengl_clients[slot].busy) {
                 break;
@@ -728,6 +1058,46 @@ static void vmsvga_passthrough_opengl(struct vmsvga_state_s *s, uint32_t offset)
         stl_le_p(p + 16, 0);
     } else if (slot < ARRAY_SIZE(s->passthrough_opengl_clients)) {
         struct VIMPassthroughOpenGLStream stream = s->passthrough_opengl_clients[slot].stream;
+        struct SBAsync *job = s->passthrough_opengl_clients[slot].async_job;
+        if (flags & VIM_GL_FETCH) {
+            if (!job || job->key.op != op || job->key.offset != offset) {
+                return;
+            }
+            if (job->key.bytes != bytes || job->key.arg != ldl_le_p(p + 20)) {
+                sb_async_abandon(s, slot);   /* not the request that is pending: drop the stream */
+                return;
+            }
+            if ((flags & VIM_GL_ABORT) && op != 4) {
+                /* cancel the wait; the slot keeps the job until action 4 (or reset) closes the stream */
+                qemu_mutex_lock(&job->lock);
+                if (!job->done) {
+                    vmsvga_gl_stream_shutdown(job->stream);
+                }
+                qemu_mutex_unlock(&job->lock);
+                return;
+            }
+            if (!qatomic_load_acquire(&job->done)) {
+                stl_le_p(p + 16, VIM_GL_PENDING);
+                return;
+            }
+            s->passthrough_opengl_clients[slot].async_job = NULL;
+            s->passthrough_opengl_clients[slot].busy = false;
+            sync.async = false;
+            sync.fetch = job;
+            if (op == 4) {
+                s->passthrough_opengl_clients[slot].token = 0;
+                vmsvga_passthrough_opengl_free_exchange(s, slot);
+                stl_le_p(p + 16, 0);
+                return;
+            }
+        } else if (op == 4 && !bytes && sync.async && (job || !s->passthrough_opengl_clients[slot].busy)) {
+            sb_async_close(s, slot, sync.key);
+            stl_le_p(p + 16, VIM_GL_PENDING);
+            return;
+        } else if (job && op == 4 && !bytes) {
+            sb_async_abandon(s, slot);       /* a kext that does not poll: no drained acknowledgement */
+            return;
+        }
         if (s->passthrough_opengl_clients[slot].busy && (op != 4 || bytes)) {
             return;
         }
@@ -740,6 +1110,22 @@ static void vmsvga_passthrough_opengl(struct vmsvga_state_s *s, uint32_t offset)
                 vmsvga_gl_stream_shutdown(stream);
                 /* Cancellation only. The unlocked owner still has to drain
                  * and retire the stream; never acknowledge GPU completion. */
+            } else if (s->passthrough_opengl_release_bql && bql_locked()) {
+                /* Close blocks until the GPU is done. The slot stays busy, but the stream leaves it first so that a
+                 * reset meanwhile cannot touch it. */
+                uint64_t epoch = s->passthrough_opengl_epoch;
+                struct vmsvga_gl_wait wait = vmsvga_passthrough_opengl_wait_begin(s, slot);
+                s->passthrough_opengl_clients[slot].stream = (struct VIMPassthroughOpenGLStream){ .fd = -1 };
+                s->passthrough_opengl_clients[slot].token = 0;
+                vmsvga_gl_stream_close(stream);
+                bql_lock();
+                DEVICE(s->legacy_panel_pci)->mem_reentrancy_guard.engaged_in_io = wait.guarded;
+                s->passthrough_opengl_clients[slot].busy = false;
+                memory_region_unref(&s->vga.vram);
+                vmsvga_passthrough_opengl_free_exchange(s, slot);
+                if (epoch == s->passthrough_opengl_epoch) {
+                    stl_le_p(p + 16, 0);
+                }
             } else {
                 vmsvga_gl_stream_close(stream);
                 s->passthrough_opengl_clients[slot].stream = (struct VIMPassthroughOpenGLStream){ .fd = -1 };
@@ -754,8 +1140,20 @@ static void vmsvga_passthrough_opengl(struct vmsvga_state_s *s, uint32_t offset)
                 receive > s->vga.vram_size - offset - 24) {
                 return;
             }
+            if (sync.fetch) {
+                if (sync.fetch->in_got == receive) {
+                    memcpy(p + 24, sync.fetch->in, receive);
+                    stl_le_p(p + 16, receive);
+                } else {
+                    sb_close_later(stream);
+                    s->passthrough_opengl_clients[slot].stream = (struct VIMPassthroughOpenGLStream){ .fd = -1 };
+                    s->passthrough_opengl_clients[slot].token = 0;
+                    vmsvga_passthrough_opengl_free_exchange(s, slot);
+                }
+                return;
+            }
             if (s->passthrough_opengl_release_bql && bql_locked()) {
-                vmsvga_passthrough_opengl_exchange_unlocked(s, slot, offset, bytes, receive);
+                vmsvga_passthrough_opengl_exchange_unlocked(s, slot, offset, bytes, receive, &sync);
                 return;
             }
             /* One ordered exchange on the same token/stream. Small in-band
@@ -785,7 +1183,7 @@ static void vmsvga_passthrough_opengl(struct vmsvga_state_s *s, uint32_t offset)
             if (got == receive) {
                 stl_le_p(p + 16, got);
             } else {
-                vmsvga_gl_stream_close(stream);
+                sb_close_later(stream);
                 s->passthrough_opengl_clients[slot].stream = (struct VIMPassthroughOpenGLStream){ .fd = -1 };
                 s->passthrough_opengl_clients[slot].token = 0;
                 vmsvga_passthrough_opengl_free_exchange(s, slot);
@@ -793,10 +1191,11 @@ static void vmsvga_passthrough_opengl(struct vmsvga_state_s *s, uint32_t offset)
         } else if (op == 7 || op == 8 || op == 10 || op == 11) {
             bool current;
             int32_t result = vmsvga_passthrough_opengl_scatter(s, slot, offset, bytes,
-                         ldl_le_p(p + 20), op != 7, op == 10, op == 11, &current);
+                         ldl_le_p(p + 20), op != 7, op == 10, op == 11, &current, &sync);
             if (current) {
                 stl_le_p(p + 16, result);
             }
+
         } else if ((op == 2 || op == 3 || op == 5 || op == 6) && bytes) {
             bool direct = op == 5 || op == 6;
             uint32_t destination = direct ? ldl_le_p(p + 20) : offset + 24;
@@ -811,22 +1210,71 @@ static void vmsvga_passthrough_opengl(struct vmsvga_state_s *s, uint32_t offset)
                   (uint64_t)destination + bytes > offset))) {
                 return;
             }
+            bool write = op == 2 || op == 6;
+            uint8_t *buffer = s->vga.vram_ptr + destination;
+            if (sync.fetch) {
+                ssize_t n = write ? (sync.fetch->failed ? -1 : (ssize_t)bytes) :
+                            (ssize_t)(sync.fetch->pre + sync.fetch->in_got);
+                if (!write && sync.fetch->pre + sync.fetch->in_got <= bytes) {
+                    memcpy(buffer + sync.fetch->pre, sync.fetch->in, sync.fetch->in_got);
+                }
+                if (op == 5 && n > 0) {
+                    memory_region_set_dirty(&s->vga.vram, destination, n);
+                }
+                stl_le_p(p + 16, n > 0 ? n : (uint32_t)-1);
+                return;
+            }
             bool unlocked = s->passthrough_opengl_release_bql && bql_locked();
             struct vmsvga_gl_wait wait = {0};
-            uint8_t *buffer = s->vga.vram_ptr + destination;
+            struct SBAsync *pending = NULL;
             if (unlocked) {
                 wait = vmsvga_passthrough_opengl_wait_begin(s, slot);
             }
-            ssize_t n;
-            do {
-                n = op == 2 || op == 6 ? vmsvga_gl_stream_write(stream, buffer, bytes) :
-                    vmsvga_gl_stream_read_expected(stream, buffer, bytes);
-            } while (n < 0 && errno == EINTR);
+            ssize_t n = 0;
+            if (write) {
+                if (!sb_ready(&sync, stream, true, bytes) && (pending = sb_async_new(stream, bytes, 0))) {
+                    memcpy(pending->out, buffer, bytes);
+                } else {
+                    do {
+                        n = vmsvga_gl_stream_write(stream, buffer, bytes);
+                    } while (n < 0 && errno == EINTR);
+                }
+            } else if (!sync.async) {
+                do {
+                    n = vmsvga_gl_stream_read_expected(stream, buffer, bytes);
+                } while (n < 0 && errno == EINTR);
+            } else {
+                /* read-expected semantics, with the budget checked before every blocking read */
+                uint32_t got = 0;
+                while (got < bytes) {
+                    if (!sb_ready(&sync, stream, false, bytes - got) &&
+                        (pending = sb_async_new(stream, 0, bytes - got))) {
+                        pending->pre = got;
+                        break;
+                    }
+                    ssize_t r = vmsvga_gl_stream_read(stream, buffer + got, bytes - got);
+                    if (r < 0 && errno == EINTR) {
+                        continue;
+                    }
+                    if (r <= 0) {
+                        break;
+                    }
+                    got += r;
+                }
+                n = got ? (ssize_t)got : -1;
+            }
             bool current = !unlocked || vmsvga_passthrough_opengl_wait_end(s, slot, wait);
             if (op == 5 && n > 0) {
                 memory_region_set_dirty(&s->vga.vram, destination, n);
             }
-            if (current) {
+            if (pending) {
+                if (current) {
+                    sb_async_start(s, slot, pending, sync.key);
+                    stl_le_p(p + 16, VIM_GL_PENDING);
+                } else {
+                    sb_async_unref(pending);
+                }
+            } else if (current) {
                 stl_le_p(p + 16, n > 0 ? n : (uint32_t)-1);
             }
         }

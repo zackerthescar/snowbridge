@@ -11,17 +11,17 @@
 	<key>Files</key>
 	<dict>
 		<key>VMsvga2Accel.kext/Contents/MacOS/VMsvga2Accel</key>
-		<string>6839d247fb4d2faac15a68d1b5d9eb7641825d7b01bbedacb4140cc0dccc3e76</string>
+		<string>d8e5c71339c89b7ca98b13a50eeda153c0ef068933f26fb7dc55e30dc684d743</string>
 	</dict>
 	<key>FormatVersion</key>
 	<integer>1</integer>
 	<key>KernelArchitecture</key>
 	<string>x86_64</string>
-	<key>Patch</key>
+	<key>Patches</key>
 	<dict>
-		<key>File</key>
-		<string>guest/kext/zero-on-alloc.patch</string>
-		<key>SHA256</key>
+		<key>guest/kext/async-wait.patch</key>
+		<string>9d5dc95beda74206fe13cf571be8aca916ac60b0289ed688797383a079e047e1</string>
+		<key>guest/kext/zero-on-alloc.patch</key>
 		<string>09a8d1817fd7c872c52af201f31993c3dba8d4d3670b7a57c85b59b5e82d5627</string>
 	</dict>
 	<key>SDKVersion</key>

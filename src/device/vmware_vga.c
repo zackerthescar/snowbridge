@@ -58,6 +58,9 @@ struct vmsvga_state_s {
     bool passthrough_opengl_bridge;
     bool legacy_event_scanout;
     bool passthrough_opengl_release_bql;
+    uint32_t passthrough_opengl_budget_us;   /* SnowBridge: synchronous share of a stream wait */
+    uint64_t passthrough_opengl_async_pending; /* ops handed to a host thread (statistics) */
+    bool passthrough_opengl_async;
     uint16_t passthrough_opengl_port;
     uint32_t legacy_panel_width, legacy_panel_height, legacy_panel_scale;
     uint32_t legacy_panel_generation, legacy_panel_ack;
@@ -76,6 +79,7 @@ struct vmsvga_state_s {
         uint32_t token;
         struct VIMPassthroughOpenGLStream stream;
         bool busy;
+        void *async_job;           /* SnowBridge: struct SBAsync while a wait continues on a host thread */
         uint8_t *exchange_request; /* Private snapshot retained through unlocked I/O. */
     } passthrough_opengl_clients[128];
 #ifdef __APPLE__
@@ -1207,6 +1211,9 @@ static uint32_t vmsvga_value_read(void *opaque, uint32_t address)
     case VIM_GL_DOORBELL_CAPABILITIES_REGISTER:
         ret = s->passthrough_opengl_bridge ? VIM_GL_DOORBELL_MAGIC : 0;
         break;
+    case VIM_GL_ASYNC_CAPABILITIES_REGISTER:
+        ret = s->passthrough_opengl_bridge && s->passthrough_opengl_async && sb_stream_wait ? VIM_GL_ASYNC_MAGIC : 0;
+        break;
     case VIM_GL_NOTIFY_CAPABILITIES_REGISTER:
         ret = s->passthrough_opengl_bridge && vmsvga_gl_backing_notify_available() ?
               VIM_GL_NOTIFY_MAGIC : 0;
@@ -2003,6 +2010,8 @@ static void pci_vmsvga_realize(PCIDevice *dev, Error **errp)
         /* Retain BQL only while accessing device state, never while waiting
          * on the native renderer. QOM remains an explicit A/B diagnostic. */
         s->chip.passthrough_opengl_release_bql = true;
+        object_property_add_uint64_ptr(OBJECT(dev), "x-gl-async-pending",
+                                       &s->chip.passthrough_opengl_async_pending, OBJ_PROP_FLAG_READ);
         object_property_add_bool(OBJECT(dev), "x-passthrough-opengl-release-bql",
                                  vmsvga_passthrough_opengl_get_release_bql,
                                  vmsvga_passthrough_opengl_set_release_bql);
@@ -2053,6 +2062,8 @@ static const Property vga_vmware_properties[] = {
     DEFINE_PROP_UINT32("passthrough-opengl-ui-scale", struct pci_vmsvga_state_s,
                        chip.legacy_panel_scale, 1),
     DEFINE_PROP_STRING("gl-library", struct pci_vmsvga_state_s, gl_library),
+    DEFINE_PROP_BOOL("gl-async", struct pci_vmsvga_state_s, chip.passthrough_opengl_async, true),
+    DEFINE_PROP_UINT32("gl-sync-budget-us", struct pci_vmsvga_state_s, chip.passthrough_opengl_budget_us, 2000),
     DEFINE_PROP_BOOL("event-scanout", struct pci_vmsvga_state_s, event_scanout, false),
     DEFINE_PROP_UINT32("vgamem_mb", struct pci_vmsvga_state_s,
                        chip.vga.vram_size_mb, 16),

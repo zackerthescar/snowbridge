@@ -33,6 +33,10 @@ static const struct VIMGLInprocessAPI *vim_passthrough_opengl_inprocess;
 static const struct VIMGLBackingNotifyAPI *vim_passthrough_opengl_backing_notify;
 static gsize vim_passthrough_opengl_inprocess_initialized;
 static void *vim_passthrough_opengl_library;
+/* SnowBridge (optional, DESIGN.md "Asynchronous stream waits"): 1 when the next read / write of `bytes` would not block,
+ * else 0 after timeout_ns.  Absent => every op stays synchronous. */
+typedef int (*SBStreamWaitFn)(void *stream, int for_write, size_t bytes, uint64_t timeout_ns);
+static SBStreamWaitFn sb_stream_wait;
 static void vmsvga_gl_load_inprocess(const char *path)
 {
     if (g_once_init_enter(&vim_passthrough_opengl_inprocess_initialized)) {
@@ -47,6 +51,7 @@ static void vmsvga_gl_load_inprocess(const char *path)
             api->open && api->read && api->write && api->readv && api->writev && api->shutdown && api->close) {
             vim_passthrough_opengl_inprocess = api;
             vim_passthrough_opengl_library = library;
+            sb_stream_wait = (SBStreamWaitFn)dlsym(library, "SBStreamWait");
             VIMGLGetBackingNotifyAPI get_notify = (VIMGLGetBackingNotifyAPI)
                 dlsym(library, "VIMPassthroughOpenGLBackingNotifyGetAPI");
             const struct VIMGLBackingNotifyAPI *notify = get_notify ?
