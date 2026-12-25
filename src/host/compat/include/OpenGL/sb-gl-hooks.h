@@ -32,6 +32,14 @@ void sb_hook_glGetTexImage(GLenum target, GLint level, GLenum format, GLenum typ
 const GLubyte *sb_hook_glGetString(GLenum name); /* SB_EMULATE glGetString sb_hook_glGetString : GL_VERSION_1_1 */
 void sb_hook_glBegin(GLenum mode); /* SB_EMULATE glBegin sb_hook_glBegin : GL_VERSION_1_1 */
 void sb_hook_glEnd(void); /* SB_EMULATE glEnd sb_hook_glEnd : GL_VERSION_1_1 */
+void sb_hook_glTexParameteri(GLenum target, GLenum pname, GLint param); /* SB_EMULATE glTexParameteri sb_hook_glTexParameteri : GL_VERSION_1_1 */
+void sb_hook_glTexParameterf(GLenum target, GLenum pname, GLfloat param); /* SB_EMULATE glTexParameterf sb_hook_glTexParameterf : GL_VERSION_1_1 */
+void sb_hook_glTexParameteriv(GLenum target, GLenum pname, const GLint *params); /* SB_EMULATE glTexParameteriv sb_hook_glTexParameteriv : GL_VERSION_1_1 */
+void sb_hook_glTexParameterfv(GLenum target, GLenum pname, const GLfloat *params); /* SB_EMULATE glTexParameterfv sb_hook_glTexParameterfv : GL_VERSION_1_1 */
+void sb_hook_glGetTexParameteriv(GLenum target, GLenum pname, GLint *params); /* SB_EMULATE glGetTexParameteriv sb_hook_glGetTexParameteriv : GL_VERSION_1_1 */
+void sb_hook_glGetTexParameterfv(GLenum target, GLenum pname, GLfloat *params); /* SB_EMULATE glGetTexParameterfv sb_hook_glGetTexParameterfv : GL_VERSION_1_1 */
+void sb_emul_glTextureRangeAPPLE(GLenum target, GLsizei length, const void *pointer); /* SB_EMULATE glTextureRangeAPPLE sb_emul_glTextureRangeAPPLE : GL_VERSION_1_1 */
+void sb_emul_glGetTexParameterPointervAPPLE(GLenum target, GLenum pname, void **params); /* SB_EMULATE glGetTexParameterPointervAPPLE sb_emul_glGetTexParameterPointervAPPLE : GL_VERSION_1_1 */
 #ifdef __cplusplus
 }
 #endif

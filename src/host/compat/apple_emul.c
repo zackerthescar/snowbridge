@@ -7,6 +7,7 @@
 #include <GL/glext.h>
 #include <stdlib.h>
 #include <stdint.h>
+#include <string.h>
 
 /* GL_APPLE_vertex_array_object == GL_ARB_vertex_array_object (names, bind-creates, state set). */
 void sb_emul_glBindVertexArrayAPPLE(GLuint a) { glBindVertexArray(a); }
@@ -109,10 +110,25 @@ void sb_emul_glFinishObjectAPPLE(GLenum object, GLint name)
 const GLubyte *sb_hook_glGetString(GLenum name)
 {
     const GLubyte *real = glGetString(name);
-    if (!real || (name != GL_VERSION && name != GL_SHADING_LANGUAGE_VERSION)) return real;
+    if (!real || (name != GL_VERSION && name != GL_SHADING_LANGUAGE_VERSION && name != GL_EXTENSIONS)) return real;
     CGLContextObj cur = CGLGetCurrentContext();
     if (!cur) return real;
     struct sb_ctx *c = SB_CTX(cur);
+    if (name == GL_EXTENSIONS) {
+        /* Legacy-profile guests: the host's extensions plus the APPLE extensions this layer implements (and tests):
+         * ycbcr_422 (CPU conversion), client_storage (no-op by definition for an indirect renderer),
+         * texture_range (hint state), vertex_array_object (ARB VAO). */
+        if (c->profile != kCGLOGLPVersion_Legacy) return real;
+        if (!c->extension_string) {
+            static const char extra[] = " GL_APPLE_ycbcr_422 GL_APPLE_client_storage GL_APPLE_texture_range GL_APPLE_vertex_array_object";
+            size_t n = strlen((const char *)real);
+            c->extension_string = malloc(n + sizeof extra);
+            if (!c->extension_string) return real;
+            memcpy(c->extension_string, real, n);
+            memcpy(c->extension_string + n, extra, sizeof extra);
+        }
+        return (const GLubyte *)c->extension_string;
+    }
     int major = 0, minor = 0;
     const char *rv = (const char *)(name == GL_VERSION ? real : glGetString(GL_VERSION));
     if (rv) sscanf(rv, "%d.%d", &major, &minor);

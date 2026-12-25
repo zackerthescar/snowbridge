@@ -34,11 +34,13 @@ struct SBSurfaceBinding {
     GLsizei width, height;
     uint64_t seen_seq;
     int row_ok;                        /* bpr is a multiple of bpe: ROW_LENGTH usable */
+    int ycbcr;                         /* GL_YCBCR_422_APPLE source: converted to RGBA8 on every upload */
     size_t bpp;
 };
 
 #include "sb-pixel.h"
 #include "sb-rowbytes.h"
+#include "sb-ycbcr.h"
 
 /* ---- GL state that pixel transfers depend on: saved, neutralised, restored ---- */
 struct pixstate { GLint pack[9], unpack[9], pbo_pack, pbo_unpack, tex_rect, client_storage; };
@@ -69,6 +71,16 @@ static int upload_locked(const struct SBSurfaceBinding *b, int define)
     struct __IOSurface *s = b->surface;
     const unsigned char *base = s->base;
     size_t row = s->bpr, bpp = b->bpp;
+    if (b->ycbcr) {
+        uint8_t *rgba = malloc((size_t)b->width * (size_t)b->height * 4); if (!rgba) return -1;
+        if (sb_ycbcr_to_rgba(base, row, b->width, b->height, b->type, rgba)) { free(rgba); return -1; }
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0); glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        GLint internal = b->internal == 0x85B9 ? GL_RGB8 : (GLint)b->internal;
+        if (define) glTexImage2D(GL_TEXTURE_RECTANGLE, 0, internal, b->width, b->height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+        else glTexSubImage2D(GL_TEXTURE_RECTANGLE, 0, 0, 0, b->width, b->height, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+        free(rgba);
+        return glGetError() ? -1 : 0;
+    }
     if (b->row_ok) {
         glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)(row / bpp));
         if (define) glTexImage2D(GL_TEXTURE_RECTANGLE, 0, (GLint)b->internal, b->width, b->height, 0, b->format, b->type, base);
@@ -238,7 +250,8 @@ CGLError CGLTexImageIOSurface2D(CGLContextObj ctx, GLenum target, GLenum interna
     if (!ctx || ctx != CGLGetCurrentContext()) return kCGLBadContext;
     if (!surface || target != GL_TEXTURE_RECTANGLE || plane != 0 || width <= 0 || height <= 0) return kCGLBadValue;
     struct sb_group *g = SB_CTX(ctx)->group;
-    size_t bpp = sb_pixel_bytes(format, type);
+    int ycbcr = format == 0x85B9 && (type == 0x85BA || type == 0x85BB);
+    size_t bpp = ycbcr ? 2 : sb_pixel_bytes(format, type);
     if (!bpp || bpp != surface->bpe || (size_t)width > surface->bpr / bpp || (size_t)height > surface->height) return kCGLBadValue;
     GLint tex = 0; glGetIntegerv(GL_TEXTURE_BINDING_RECTANGLE, &tex);
     if (!tex) return kCGLBadValue;
@@ -247,7 +260,7 @@ CGLError CGLTexImageIOSurface2D(CGLContextObj ctx, GLenum target, GLenum interna
     struct SBSurfaceBinding *b = calloc(1, sizeof(*b)); if (!b) return kCGLBadAlloc;
     b->group = g; b->surface = (struct __IOSurface *)CFRetain(surface); b->texture = (GLuint)tex;
     b->internal = internal; b->format = format; b->type = type; b->width = width; b->height = height;
-    b->bpp = bpp; b->row_ok = surface->bpr % bpp == 0;
+    b->bpp = bpp; b->row_ok = surface->bpr % bpp == 0; b->ycbcr = ycbcr;
     pthread_mutex_lock(&surface->mutex);
     b->seen_seq = surface->seq;
     pthread_mutex_unlock(&surface->mutex);
@@ -289,7 +302,7 @@ static void refresh_if_stale(struct SBSurfaceBinding *b)
 }
 static void mark_writer(struct SBSurfaceBinding *b)
 {
-    if (!b) return;
+    if (!b || b->ycbcr) return;           /* a converted YCbCr texture is read-only */
     struct __IOSurface *s = b->surface;
     if (b->seen_seq < s->seq) refresh_if_stale(b);
     SB_LOG("IOSurface %u: texture %u is now the GPU writer\n", s->id, b->texture);
@@ -311,13 +324,14 @@ void sb_hook_glBindTexture(GLenum target, GLuint texture)
 }
 void sb_hook_glDeleteTextures(GLsizei n, const GLuint *names)
 {
-    if (n > 0 && names) for (GLsizei i = 0; i < n; ++i) { struct SBSurfaceBinding *b = current_binding(names[i]); if (b) drop_binding(b); }
+    if (n > 0 && names) for (GLsizei i = 0; i < n; ++i) { struct SBSurfaceBinding *b = current_binding(names[i]); if (b) drop_binding(b); sb_texattr_forget(names[i]); }
     glDeleteTextures(n, names);
 }
 void sb_hook_glTexImage2D(GLenum target, GLint level, GLint internal, GLsizei w, GLsizei h, GLint border,
     GLenum format, GLenum type, const void *pixels)
 {
     if (target == GL_TEXTURE_RECTANGLE) { struct SBSurfaceBinding *b = bound_rect_binding(); if (b) drop_binding(b); }  /* new storage detaches */
+    if (format == 0x85B9 /* GL_YCBCR_422_APPLE */) { sb_ycbcr_tex(0, target, level, internal, 0, 0, w, h, border, type, pixels); return; }
     struct sb_rb rb; if (sb_rb_begin(0, format, type, &rb)) return;
     glTexImage2D(target, level, internal, w, h, border, format, type, pixels);
     sb_rb_end(&rb);
@@ -325,6 +339,7 @@ void sb_hook_glTexImage2D(GLenum target, GLint level, GLint internal, GLsizei w,
 void sb_hook_glTexSubImage2D(GLenum target, GLint level, GLint x, GLint y, GLsizei w, GLsizei h,
     GLenum format, GLenum type, const void *pixels)
 {
+    if (format == 0x85B9) { sb_ycbcr_tex(1, target, level, 0, x, y, w, h, 0, type, pixels); if (target == GL_TEXTURE_RECTANGLE) mark_writer(bound_rect_binding()); return; }
     struct sb_rb rb; if (sb_rb_begin(0, format, type, &rb)) return;
     glTexSubImage2D(target, level, x, y, w, h, format, type, pixels);
     sb_rb_end(&rb);

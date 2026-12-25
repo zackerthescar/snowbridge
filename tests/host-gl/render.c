@@ -285,6 +285,114 @@ static void t_shared(struct W *w, uint32_t c)
     expect_no_error(w, c2, "shared context");
     w_send(w, DG_DESTROY, c2, 0, NULL, NULL, 0, NULL);
 }
+static void t_ycbcr(struct W *w, uint32_t c)
+{
+    CHECK(w->caps & (1ull << 58));
+    for (int variant = 0; variant < 2; ++variant) {
+        setup2d(w, c); clear(w, c, 0, 0, 0);
+        uint32_t tex = w_gen1(w, c, DG_OP_gen_textures);
+        w_op(w, c, DG_OP_bind_texture, GL_TEXTURE_2D, tex, 0, 0);
+        w_op(w, c, DG_OP_tex_parameteri, GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST, 0);
+        w_op(w, c, DG_OP_tex_parameteri, GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST, 0);
+        /* row 0 white (Y=235), row 1 red (Y=81 Cb=90 Cr=240), video range BT.601 */
+        const uint8_t uyvy[8] = { 128, 235, 128, 235,  90, 81, 240, 81 };       /* 2vuy: Cb Y0 Cr Y1 */
+        const uint8_t yuvs[8] = { 235, 128, 235, 128,  81, 90, 81, 240 };       /* yuvs: Y0 Cb Y1 Cr */
+        struct pk p; pk_init(&p);
+        p.a[0] = GL_TEXTURE_2D; p.a[2] = GL_RGB; p.a[3] = 2; p.a[4] = 2; p.a[6] = 0x85B9; p.a[7] = variant ? 0x85BA : 0x85BB;
+        pk_ptr(&p, 8, variant ? yuvs : uyvy, 8);
+        pk_send(w, DG_OP_tex_image2D, c, 0, &p, NULL);
+        w_op(w, c, DG_OP_enable, GL_TEXTURE_2D, 0, 0, 0);
+        w_op(w, c, DG_OP_tex_envi, GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE, 0);
+        quad(w, c, 1, 1); read_back(w, c);
+        w_op(w, c, DG_OP_disable, GL_TEXTURE_2D, 0, 0, 0);
+        CHECK_PX(16, 12, 255, 255, 255, variant ? "ycbcr yuvs white" : "ycbcr 2vuy white");
+        CHECK_PX(48, 36, 254, 0, 0, variant ? "ycbcr yuvs red" : "ycbcr 2vuy red");
+        expect_no_error(w, c, "ycbcr");
+    }
+}
+static void t_texture_hint(struct W *w, uint32_t c)
+{
+    uint32_t tex = w_gen1(w, c, DG_OP_gen_textures);
+    w_op(w, c, DG_OP_bind_texture, GL_TEXTURE_RECTANGLE, tex, 0, 0);
+    w_op(w, c, DG_OP_tex_parameteri, GL_TEXTURE_RECTANGLE, 0x85BC, 0x85BF /* STORAGE_SHARED */, 0);
+    struct pk gp; pk_init(&gp); gp.a[0] = GL_TEXTURE_RECTANGLE; gp.a[1] = 0x85BC; int z[4] = { 0 }; pk_ptr(&gp, 2, z, 4); int o[8] = { 0 };
+    struct DGReply r = pk_send(w, DG_OP_get_tex_parameteriv, c, DG_REPLY, &gp, o); CHECK(!r.error && o[0] == 0x85BF);
+    expect_no_error(w, c, "texture storage hint");
+}
+static void t_surface_float(struct W *w, uint32_t c)
+{
+    setup2d(w, c); clear(w, c, 0, 0, 0);
+    struct DGReply r = w_send(w, DG_SURFACE_ACQUIRE, c, DG_REPLY, (uint64_t[16]){ 91, 1, 4, 4, VIM_GL_PIXEL_RGBA16 }, NULL, 0, NULL);
+    uint32_t lease = (uint32_t)r.result; CHECK(!r.error && lease);
+    if (!lease) return;
+    uint16_t px16[4 * 4 * 4];
+    for (int y = 0; y < 4; ++y) for (int x = 0; x < 4; ++x) { uint16_t *p = px16 + (y * 4 + x) * 4;
+        p[0] = x < 2 ? 0xFFFF : 0; p[1] = x < 2 ? 0 : 0xFFFF; p[2] = 0; p[3] = 0xFFFF; }
+    struct pk p; pk_init(&p); p.a[0] = lease; p.a[1] = 1; p.a[2] = 4; p.a[3] = 4; pk_ptr(&p, 4, px16, sizeof px16);
+    r = pk_send(w, DG_SURFACE_UPLOAD, c, DG_REPLY | DG_INPUT_ONLY, &p, NULL); CHECK(!r.error);
+    uint32_t tex = w_gen1(w, c, DG_OP_gen_textures);
+    w_op(w, c, DG_OP_bind_texture, GL_TEXTURE_RECTANGLE, tex, 0, 0);
+    r = w_call(w, c, DG_SURFACE_BIND, lease, 0x805B /* GL_RGBA16 */, 0, 0); CHECK(!r.error);
+    w_op(w, c, DG_OP_tex_parameteri, GL_TEXTURE_RECTANGLE, GL_TEXTURE_MIN_FILTER, GL_NEAREST, 0);
+    w_op(w, c, DG_OP_tex_parameteri, GL_TEXTURE_RECTANGLE, GL_TEXTURE_MAG_FILTER, GL_NEAREST, 0);
+    w_op(w, c, DG_OP_enable, GL_TEXTURE_RECTANGLE, 0, 0, 0);
+    w_op(w, c, DG_OP_tex_envi, GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE, 0);
+    quad(w, c, 4, 4); read_back(w, c);
+    w_op(w, c, DG_OP_disable, GL_TEXTURE_RECTANGLE, 0, 0, 0);
+    CHECK_PX(10, 10, 255, 0, 0, "RGBA16 surface left red"); CHECK_PX(54, 10, 0, 255, 0, "RGBA16 surface right green");
+    expect_no_error(w, c, "float surface");
+    w_call(w, c, DG_SURFACE_RELEASE, lease, 0, 0, 0);
+}
+static void t_dxt(struct W *w, uint32_t c)
+{
+    setup2d(w, c); clear(w, c, 0, 0, 0);
+    uint32_t tex = w_gen1(w, c, DG_OP_gen_textures);
+    w_op(w, c, DG_OP_bind_texture, GL_TEXTURE_2D, tex, 0, 0);
+    w_op(w, c, DG_OP_tex_parameteri, GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST, 0);
+    w_op(w, c, DG_OP_tex_parameteri, GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST, 0);
+    /* one DXT1 4x4 block: colour0=pure red (0xF800), colour1=0, all indices 0 */
+    const uint8_t block[8] = { 0x00, 0xF8, 0x00, 0x00, 0, 0, 0, 0 };
+    struct pk p; pk_init(&p); p.a[0] = GL_TEXTURE_2D; p.a[2] = 0x83F0 /* COMPRESSED_RGB_S3TC_DXT1_EXT */; p.a[3] = 4; p.a[4] = 4; p.a[6] = 8;
+    pk_ptr(&p, 7, block, 8);
+    pk_send(w, DG_OP_compressed_tex_image2D, c, 0, &p, NULL);
+    w_op(w, c, DG_OP_enable, GL_TEXTURE_2D, 0, 0, 0);
+    w_op(w, c, DG_OP_tex_envi, GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE, 0);
+    quad(w, c, 1, 1); read_back(w, c);
+    w_op(w, c, DG_OP_disable, GL_TEXTURE_2D, 0, 0, 0);
+    CHECK_PX(32, 24, 255, 0, 0, "DXT1 red block");
+    expect_no_error(w, c, "dxt1");
+}
+static void t_draw_arrays(struct W *w, uint32_t c)
+{
+    setup2d(w, c); clear(w, c, 0, 0, 0);
+    w_op(w, c, DG_OP_color4f, A_f(0), A_f(0), A_f(1), A_f(1));
+    const float v[6] = { -1, -1, 1, -1, 0, 1 };
+    struct DGVertexArray d = { .slot = 0, .size = 2, .type = GL_FLOAT, .stride = 0, .normalized = 0, .buffer = 0, .pointer = 40 + 1, .bytes = sizeof v };
+    struct pk p; pk_init(&p); p.a[0] = GL_TRIANGLES; p.a[1] = 0; p.a[2] = 3; p.a[8] = 1;
+    pk_ptr(&p, 6, &d, sizeof d);          /* descriptor at payload offset 0 */
+    pk_ptr(&p, 9, v, sizeof v);           /* vertex data at offset 40; slot 9 is unused by the host */
+    p.a[9] = 0;
+    pk_send(w, DG_DRAW, c, 0, &p, NULL);
+    read_back(w, c);
+    CHECK_PX(32, 20, 0, 0, 255, "client-array draw centre"); CHECK_PX(2, 24, 0, 0, 0, "client-array draw outside");
+    expect_no_error(w, c, "draw arrays");
+}
+static void t_core_profile(struct W *w)
+{
+    uint32_t c = w_create(w, 0, 24, 8, 0, 0x3200); CHECK(c != 0);
+    if (!c || w_resize(w, c, WID, HEI)) return;
+    w_op(w, c, DG_OP_viewport, 0, 0, WID, HEI);
+    clear(w, c, 0.25f, 0.5f, 0.75f);
+    read_back(w, c);
+    CHECK_PX(10, 10, 64, 128, 191, "core 3.2 clear");
+    /* GLSL 1.50 program, VBO-backed generic attribute draw */
+    uint32_t prog = make_shader_program(w, c,
+        "#version 150\nin vec2 pos;\nvoid main(){ gl_Position = vec4(pos, 0.0, 1.0); }\n",
+        "#version 150\nout vec4 colour;\nvoid main(){ colour = vec4(1.0, 0.5, 0.0, 1.0); }\n");
+    CHECK(prog != 0);
+    expect_no_error(w, c, "core profile setup");
+    w_send(w, DG_DESTROY, c, 0, NULL, NULL, 0, NULL);
+}
 static void t_interleave(struct W *w, uint32_t c)
 {
     /* context A is inside Begin/End while the stream services context B (guest threads share one stream) */
@@ -324,6 +432,12 @@ int main(int argc, char **argv)
     t_float_fbo(&w, c);
     t_row_bytes(&w, c);
     t_shared(&w, c);
+    t_ycbcr(&w, c);
+    t_texture_hint(&w, c);
+    t_surface_float(&w, c);
+    t_dxt(&w, c);
+    t_draw_arrays(&w, c);
+    t_core_profile(&w);
     w_close(&w);
     { struct W w2; if (!w_open(&w2, lib) && !w_hello(&w2)) { uint32_t c3 = w_create(&w2, 0, 24, 0, 0, 0);
         if (c3 && !w_resize(&w2, c3, WID, HEI)) t_interleave(&w2, c3); w_close(&w2); } }

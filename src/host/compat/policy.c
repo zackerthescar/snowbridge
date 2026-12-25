@@ -19,13 +19,11 @@ static int unmasked(void) { const char *e = getenv("SNOWBRIDGE_GL_UNMASK"); retu
 void SBPolicyMaskCaps(uint64_t *caps)
 {
     if (unmasked()) return;
-    /* ycbcr_422 / client_storage / texture_range are APPLE-only: advertised only once emulated (wire test pending) */
-    *caps &= ~CAP_APPLE_VIDEO_TEXTURES;
+    (void)caps;                         /* APPLE_VIDEO_TEXTURES: ycbcr/client_storage/texture_range emulated and tested (render.c) */
 }
 void SBPolicyMaskFeatures(uint32_t *f1, uint32_t *f2, uint32_t *f3)
 {
     if (unmasked()) return;
-    *f1 &= ~F1_IOSURFACE_PACKED_422;   /* packed 4:2:2 IOSurfaces need GL_APPLE_ycbcr_422 sampling */
     *f2 &= ~F2_APPLE_ARRAYS;           /* APPLE_vertex_array_range / element_array: no host equivalent wired yet */
     *f3 &= ~F3_VIDEO_IOSURFACE;        /* VideoToolbox IOSurface import is macOS-only */
 #ifdef SNOWBRIDGE_NO_OPENCL

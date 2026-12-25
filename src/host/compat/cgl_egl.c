@@ -315,10 +315,11 @@ static void ctx_free(struct sb_ctx *c)
     if (g && __atomic_sub_fetch(&g->refs, 1, __ATOMIC_ACQ_REL) == 0) {
         sb_iosurface_group_released(g);
         sb_apple_group_released(g);
+        sb_pixelstore_group_released(g);
         if (g->service != EGL_NO_CONTEXT) eglDestroyContext(d, g->service);
         pthread_mutex_destroy(&g->lock); pthread_mutex_destroy(&g->service_lock); free(g);
     }
-    free(c->pf); free(c);
+    free(c->extension_string); free(c->pf); free(c);
 }
 CGLError CGLCreateContext(CGLPixelFormatObj pix, CGLContextObj share, CGLContextObj *out)
 {

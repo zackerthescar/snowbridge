@@ -41,7 +41,7 @@ in-process API and compare pixels. NVIDIA: all pass; Mesa radeonsi: all pass; AS
 * `pixelstore.c` — `GL_PACK/UNPACK_ROW_BYTES_APPLE` and `GL_UNPACK_CLIENT_STORAGE_APPLE` are emulated per CGL context
   (set/get hooks) and translated to ROW_LENGTH/ALIGNMENT around every pixel transfer (Tex*Image1/2/3D, ReadPixels, DrawPixels,
   GetTexImage). A row stride that is not a multiple of the element size is refused with GL_INVALID_OPERATION.
-* `apple_emul.c` — GL_APPLE_vertex_array_object (-> ARB VAO), GL_APPLE_flush_buffer_range's FlushMappedBufferRangeAPPLE,
+* `ycbcr.c` — YCbCr->RGBA conversion. `apple_emul.c` — GL_APPLE_vertex_array_object (-> ARB VAO), GL_APPLE_flush_buffer_range's FlushMappedBufferRangeAPPLE,
   GL_APPLE_flush_render (Flush/FinishRenderAPPLE), GL_APPLE_fence (-> ARB_sync, per share group name table),
   Test/FinishObjectAPPLE; guest-visible `GL_VERSION`/`GLSL` strings (see below); Begin/End bracket tracking.
 * `cf.c`, `dispatch.c`, `snowbridge-*.h` — CoreFoundation subset, serial dispatch queues, stubs for the compiled-out pieces.
@@ -67,8 +67,7 @@ removes bits whose Apple-specific path is not implemented/verified on Linux:
 
 | bit | state | evidence / reason |
 |---|---|---|
-| `DG_CAP_APPLE_VIDEO_TEXTURES` | **masked** | ycbcr_422 / client_storage / texture_range not emulated yet (guest would never see GL_APPLE_ycbcr_422) |
-| `DG_FEATURE_IOSURFACE_PACKED_422` | **masked** | packed 4:2:2 IOSurfaces need ycbcr sampling |
+| `DG_CAP_APPLE_VIDEO_TEXTURES`, `DG_FEATURE_IOSURFACE_PACKED_422` | advertised | GL_APPLE_ycbcr_422 = CPU BT.601 video-range conversion to RGBA8 at upload (TexImage2D/TexSubImage2D and CGLTexImageIOSurface2D with YCBCR format); client_storage = no-op (indirect renderer); texture_range / TEXTURE_STORAGE_HINT_APPLE = stored hint state. Test: render.c `t_ycbcr`, `t_texture_hint` (2vuy and yuvs). The host-visible extension string gains GL_APPLE_ycbcr_422 / client_storage / texture_range / vertex_array_object for Legacy contexts only. IOSurface-bound packed 4:2:2 is implemented but not yet wire-tested |
 | `DG_FEATURE2_APPLE_ARRAYS` | **masked** | would advertise GL_APPLE_vertex_array_range/element_array; no host equivalent wired |
 | `DG_FEATURE3_VIDEO_IOSURFACE` | **masked** | VideoToolbox is macOS-only |
 | `DG_FEATURE3_CL_SHAREGROUP` | masked only when built without OpenCL | |
@@ -92,3 +91,11 @@ Add a wire test before removing an entry from the mask.
 ## Edits to third_party/vim (all `#ifdef __linux__`/`SNOWBRIDGE`)
 `passthrough-opengl-host.c` (OpenCL/Video stub switches, policy hook calls in HELLO, teardown Begin fix),
 `direct-vram-drawable-host.c` (Linux vram-memory shim), `passthrough-opengl-surfaces-host.c` (display-sender stub).
+
+## Test inventory (tests/host-gl, run with `tests/host-gl/run.sh`)
+basic (HELLO/create/clear/readback), render (101 checks: fixed function, 2D, rectangle BGRA 8888_REV, GLSL 1.20, ARB fp,
+retained surfaces incl. RGBA16, APPLE_fence, RGBA16F/32F FBO + ARB fp, ROW_BYTES, shared contexts, ycbcr, storage hint,
+DXT1, client-array DG_DRAW, core 3.2 context + GLSL 1.50, known-limitation interleave), strings (version/extension audit),
+threads (8 streams x 12 open/abandon-in-Begin/shutdown cycles; 0 live streams and 0 live CGL contexts afterwards), bench
+(~3 us round trip, 4-8 M async ops/s, 3 GB/s 256x256 readback in-process). NVIDIA 4090 and Mesa radeonsi pass;
+`SANITIZE=asan` on Mesa clean (NVIDIA's driver cannot run under ASan).

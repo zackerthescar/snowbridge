@@ -8,4 +8,7 @@
 struct sb_rb { int active, pack; GLint length, alignment; };
 int sb_rb_begin(int pack, GLenum format, GLenum type, struct sb_rb *s);   /* 0 ok (maybe inactive), -1: error raised */
 void sb_rb_end(const struct sb_rb *s);
+/* GL_APPLE_ycbcr_422 upload (converted to RGBA8 on the CPU); handles unpack state incl. ROW_BYTES. */
+int sb_ycbcr_tex(int sub, GLenum target, GLint level, GLint internal, GLint xo, GLint yo, GLsizei w, GLsizei h,
+                 GLint border, GLenum type, const void *pixels);
 #endif

@@ -8,7 +8,7 @@ OUT=.build/host/tests; mkdir -p $OUT
 W=.build/host/wire
 V=third_party/vim
 SANFLAG=""; case "$LIB" in *asan*) SANFLAG="-fsanitize=address,undefined";; esac
-TESTS=${TESTS:-basic render}
+TESTS=${TESTS:-basic render strings threads}
 for t in $TESTS; do
   gcc -std=gnu11 -O1 -g -Wall -Wno-unused-function -Wno-unused-variable -I tests/host-gl -I $W -I $V/PassthroughOpenGL -I $V/vendor/qemu/include -I $V/vendor/source/VMsvga2/vminclude \
       -I src/host/compat/include -DGL_GLEXT_PROTOTYPES $SANFLAG tests/host-gl/$t.c -o $OUT/$t -ldl -lm -lpthread
