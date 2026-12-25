@@ -4,14 +4,13 @@
 #
 #   OSNAME=sl|lion         (set by wrappers)
 #   INSTALL=1              attach the installer disk(s)
-#   PCI slots are pinned (VGA 0x1, EHCI 0x2, e1000 0x3, r600 0x4) so macOS network/device identity is stable across modes.
-#   R600=1                 r600 device only (no -vga std); R600=2: -vga std stays as boot console and
-#                          the r600 is a second GPU.  Both use the device agent's
-#                          .build/qemu-build/qemu-system-x86_64.
-#   ROMFILE=path           r600 option ROM (default R600=1: .build/r600-full.rom | .build/gop/r600.rom | .build/r600.rom;
-#                          R600=2: .build/r600.rom)
-#   SSH_PORT=2222|2223     host port forwarded to guest :22 (sl|lion)
-#   ARCH=x86_64|i386       kernel arch (selects opencore-<os>[-arch32].img; default x86_64)
+#   PCI slots are pinned (EHCI 0x2, e1000 0x3, vmware-svga 0x4 [VGA 0x1 with VIM=0]).
+#   VIM=1 (default)        SnowBridge device only: .build/qemu-build QEMU, ESP with VIM's VMsvga2 kexts injected
+#                          (opencore-<os>-vim.img), `-device vmware-svga,passthrough-opengl-bridge=on,vgamem_mb=512`.
+#   GL_LIB=path            executor .so (default .build/host/libsnowbridge-host.so if present; GL_LIB= disables)
+#   GPU_PRESENT=1          ESP with VIM's AccelCaps=15 + GPU presentation (default: CPU-primary publication, AccelCaps 11)
+#   VGAMEM_MB=512 PANEL_W=1280 PANEL_H=800 EVENT_SCANOUT=1
+#   VIM=0                  stock `-device VGA` + stock QEMU (control)
 #   MEM=4G SMP=2 DISK=path VNC=:7 (unix socket if VNC=unix) HEADLESS=1 (default)
 #   BOOT_ARGS="..."        override OpenCore boot-args (default "-v keepsyms=1 debug=0x100 arch=<ARCH>")
 #   PICKER_TIMEOUT=N       OpenCore picker timeout in s (default 3 = auto-boot default entry; 0 with INSTALL=1)
@@ -33,23 +32,17 @@ VARS=$IMG/OVMF_VARS-$OSNAME.fd
 QMP=${QMP:-$IMG/$OSNAME.qmp}
 OSK="ourhardworkbythesewordsguardedpleasedontsteal(c)AppleComputerInc"
 
-if [ "${R600:-0}" != 0 ]; then
+# SnowBridge device (VIM's vmware-svga) is the default; VIM=0 boots the stock VGA + stock QEMU as a control.
+if [ "${VIM:-1}" = 1 ]; then
     QEMU=${QEMU:-$ROOT/.build/qemu-build/qemu-system-x86_64}
-    ESP=$IMG/opencore-$OSNAME-r600.img
-    R600ARG=--r600
-    # default ROM: R600=1 -> combined AtomBIOS+UEFI GOP image (r600 console for OVMF/OpenCore/boot);
-    # R600=2 -> plain AtomBIOS (the -vga std device stays the console)
-    if [ -z "${ROMFILE:-}" ]; then
-        if [ "$R600" = 1 ]; then cands=("$ROOT/.build/r600-full.rom" "$ROOT/.build/gop/r600.rom" "$ROOT/.build/r600.rom")
-        else cands=("$ROOT/.build/r600.rom"); fi
-        for c in "${cands[@]}"; do [ -f "$c" ] && { ROMFILE=$c; break; }; done
-    fi
+    ESP=$IMG/opencore-$OSNAME-vim.img
+    VIMARG=--vim
 else
     QEMU=${QEMU:-qemu-system-x86_64}
     ESP=$IMG/opencore-$OSNAME.img
-    R600ARG=
+    VIMARG=
 fi
-[ -f "$ESP" ] && [ "${REBUILD_ESP:-1}" = 0 ] || python3 "$HERE/build-esp.py" --os "$OSNAME" ${R600ARG:+$R600ARG ${ROMFILE:+--rom $ROMFILE}} ${BOOT_ARGS:+--boot-args "$BOOT_ARGS"} --timeout "${PICKER_TIMEOUT:-$([ "${INSTALL:-0}" = 1 ] && echo 0 || echo 3)}" $([ "${ARCH:-x86_64}" = i386 ] && echo --arch32)
+[ -f "$ESP" ] && [ "${REBUILD_ESP:-1}" = 0 ] || python3 "$HERE/build-esp.py" --os "$OSNAME" ${VIMARG:+$VIMARG}${GPU_PRESENT:+ --gpu-presentation} ${BOOT_ARGS:+--boot-args "$BOOT_ARGS"} --timeout "${PICKER_TIMEOUT:-$([ "${INSTALL:-0}" = 1 ] && echo 0 || echo 3)}" $([ "${ARCH:-x86_64}" = i386 ] && echo --arch32)
 [ -f "$DISK" ] || qemu-img create -f qcow2 "$DISK" 60G
 [ -f "$VARS" ] || cp "$OVMF_FD/OVMF_VARS.fd" "$VARS" && chmod u+w "$VARS"
 
@@ -81,21 +74,23 @@ if [ "${INSTALL:-0}" = 1 ]; then
                  -device ide-hd,drive=esd,bus=ide.3) ;;
   esac
 fi
-if [ "${R600:-0}" != 0 ]; then
-  [ -f "${ROMFILE:-}" ] || ROMFILE=
-  # RES=WxH: monitor EDID with that preferred 60 Hz mode on the dual-link connector only (ddc_mask=2), so the
-  # guest sees exactly one display (the one we scan out)
-  if [ -n "${RES:-}" ]; then
-    RW=${RES%x*}; RH=${RES#*x}
-    R600_DEVPROPS="${R600_DEVPROPS:-},xres=$RW,yres=$RH,xmax=$RW,ymax=$RH,refresh_rate=60000,ddc_mask=2"
-  fi
-  args+=(-device "r600,addr=0x4${ROMFILE:+,romfile=$ROMFILE}${R600_DEVPROPS:-}")
-  [ "${R600}" = 2 ] && args+=(-vga none -device VGA,addr=0x1) || args+=(-vga none)
+if [ "${VIM:-1}" = 1 ]; then
+  # Reference: VIMSession.m ("-vga vmware", vmware-svga.passthrough-opengl-bridge=on, vgamem_mb=512, panel w/h/scale).
+  # GL_LIB = in-process executor (ABI 2); empty => no executor, the guest sees no GL stream (2D only).
+  GL_LIB=${GL_LIB-$(for c in "$ROOT/.build/host/libsnowbridge-host.so"; do [ -f "$c" ] && echo "$c"; done)}
+  svga="vmware-svga,addr=${SVGA_ADDR:-0x4},passthrough-opengl-bridge=on,vgamem_mb=${VGAMEM_MB:-512},passthrough-opengl-panel-width=${PANEL_W:-1280},passthrough-opengl-panel-height=${PANEL_H:-800}"
+  # VIM caps the advertised VRAM for Snow Leopard (its GL compositor converts MB->bytes in 32 bits)
+  [ "$OSNAME" = sl ] && [ -n "${VIM_PASSTHROUGH_OPENGL_MAX_VRAM_MB-2047}" ] && export VIM_PASSTHROUGH_OPENGL_MAX_VRAM_MB=${VIM_PASSTHROUGH_OPENGL_MAX_VRAM_MB-2047}
+  [ -n "$GL_LIB" ] && svga+=",gl-library=$GL_LIB"
+  [ "${EVENT_SCANOUT:-0}" = 1 ] && svga+=",event-scanout=on"
+  args+=(-vga none -device "$svga")
 else
   args+=(-vga none -device VGA,addr=0x1)
 fi
 if [ "${EPHEMERAL:-0}" = 1 ]; then args+=(-snapshot); fi   # discard all disk writes (also lets runs coexist with overlays on the same base)
-if [ "${VNC:-}" ]; then args+=(-vnc "$VNC"); fi
+# A headless VM still needs a display listener: with no UI attached QEMU never refreshes the console from the
+# SVGA/VGA firmware framebuffer, and VMsvga2 then claims a stale 640x480 "firmware mode". Default: private VNC unix socket.
+case "${VNC-unix}" in unix) args+=(-vnc "unix:$IMG/$OSNAME.vnc") ;; "") ;; *) args+=(-vnc "$VNC") ;; esac
 args+=(-display "${DISPLAY_OPT:-none}")
 [ "${SNAP:-}" ] && args+=(-loadvm "$SNAP")
 # shellcheck disable=SC2206

@@ -2,22 +2,22 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Boot a Mac guest in a given GPU mode, wait for ssh, collect diagnostics, shut down.
 #
-#   guest/mac/collect.sh [sl|lion] [mode]     mode: 0 (-vga std, default) | 1 (r600 only) | 2 (std + r600)
+#   guest/mac/collect.sh [sl|lion] [mode]     mode: 1 (SnowBridge vmware-svga, default) | 0 (stock VGA control)
 #   env: WAIT=300 (s to wait for ssh) SETTLE=20 (s after ssh before collecting) EXTRA_CMDS="cmd;cmd"
 #        EPHEMERAL=0 to persist guest changes (default 1: -snapshot, base images untouched)
 #        QEMU=path (override binary) NOSHUTDOWN=1 (leave VM running)
-# Output: guest/work/mac-results/<ts>-<os>-r600<mode>/ {ioreg.txt kextstat.txt system.log dmesg.txt
+# Output: guest/work/mac-results/<ts>-<os>-vim<mode>/ {ioreg.txt kextstat.txt system.log dmesg.txt
 #         ioreg-display.txt sysprof-displays.txt qemu.log screen.png ...}
 # Guest access: user kiloscale, key guest/work/ssh/id_rsa (see docs/guest-mac-notes.md); ssh needs legacy
 # algorithms for the old OpenSSH in 10.6/10.7.
 set -uo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
-OSN=${1:-sl}; MODE=${2:-0}
+OSN=${1:-sl}; MODE=${2:-1}
 # pick a free host port unless SSH_PORT is given, so concurrent runs never collide
 PORT=${SSH_PORT:-$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')}
 TS=$(date +%Y%m%d-%H%M%S)
-OUT=$ROOT/guest/work/mac-results/$TS-$OSN-r600$MODE-$$
+OUT=$ROOT/guest/work/mac-results/$TS-$OSN-vim$MODE-$$
 mkdir -p "$OUT"
 SSH=(ssh -i "$ROOT/guest/work/ssh/id_rsa" -p "$PORT" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
      -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedAlgorithms=+ssh-rsa
@@ -28,7 +28,7 @@ g() { "${SSH[@]}" "$@"; }
 cd "$ROOT"
 QMP=$OUT/qmp.sock
 export QMP
-SSH_PORT=$PORT OSNAME=$OSN R600=$MODE EPHEMERAL=${EPHEMERAL:-1} bash "$HERE/run.sh" > "$OUT/qemu.log" 2>&1 &
+SSH_PORT=$PORT OSNAME=$OSN VIM=$MODE EPHEMERAL=${EPHEMERAL:-1} bash "$HERE/run.sh" > "$OUT/qemu.log" 2>&1 &
 QPID=$!
 trap 'kill $QPID 2>/dev/null' EXIT
 

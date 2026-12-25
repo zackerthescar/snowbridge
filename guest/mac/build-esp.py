@@ -69,6 +69,10 @@ def main():
     ap.add_argument("--r600", action="store_true", help="inject r600 DeviceProperties")
     ap.add_argument("--rom", default=os.path.join(ROOT, ".build", "r600.rom"),
                     help="VBIOS injected as ATY,bin_image with --r600 (default .build/r600.rom)")
+    ap.add_argument("--vim", action="store_true",
+                    help="SnowBridge: inject VIM's VMsvga2/VMsvga2Accel kexts (PCI 15ad:0405 paravirtual GL device)")
+    ap.add_argument("--gpu-presentation", action="store_true",
+                    help="with --vim: VIM's AccelCaps=15 + VIMDirectGLGPUPresentation (needs a host display consumer)")
     ap.add_argument("--arch32", action="store_true", help="force i386 kernel")
     ap.add_argument("--picker", default="Builtin")
     ap.add_argument("--timeout", type=int, default=0)
@@ -87,6 +91,9 @@ def main():
     cfg = oc_config.build(sample, os_name=a.os, boot_args=ba, r600=a.r600, rom_path=(a.rom if a.r600 and os.path.exists(a.rom) else None),
                           picker=a.picker, timeout=a.timeout, smbios=a.smbios)
 
+    if a.vim:
+        oc_config.add_vim(cfg, a.os)
+
     stage = os.path.join(CACHE, "esp-%s" % a.os)
     shutil.rmtree(stage, ignore_errors=True)
     oc = os.path.join(stage, "EFI", "OC")
@@ -102,6 +109,8 @@ def main():
         with open(os.path.join(oc, "Drivers", d), "wb") as f:
             f.write(z.read("X64/EFI/OC/Drivers/" + d) if d != "HfsPlusLegacy.efi"
                     else open(fetch_hfsplus(), "rb").read())
+    if a.vim:
+        oc_config.install_vim_kexts(os.path.join(oc, "Kexts"), a.os, a.gpu_presentation)
     cfg["UEFI"]["Drivers"] = [{"Path": d, "Enabled": True, "Arguments": "", "Comment": "",
                                "LoadEarly": False} for d in drivers]
     if a.picker != "Builtin":
@@ -122,7 +131,7 @@ def main():
                              "RealPath": False, "TextMode": False}]
     oc_config.dump(cfg, os.path.join(oc, "config.plist"))
 
-    suffix = a.os + ("-r600" if a.r600 else "")
+    suffix = a.os + ("-r600" if a.r600 else "") + ("-vim" if a.vim else "")
     out = a.output or os.path.join(ROOT, "guest", "images", "opencore-%s.img" % suffix)
     os.makedirs(os.path.dirname(out), exist_ok=True)
     fat = os.path.join(CACHE, "esp-%s.fat" % a.os)

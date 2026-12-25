@@ -5,7 +5,9 @@ The plist is built from OpenCore's own Docs/Sample.plist (so every key
 required by the pinned release exists) with the overrides below applied.
 """
 import copy
+import os
 import plistlib
+import shutil
 
 # Stable fake identity; NOT a real Apple serial.
 SERIAL = "KS6000000000"
@@ -151,6 +153,73 @@ def build(sample, *, os_name, boot_args, arch64=True, r600=False, rom_path=None,
     c["DeviceProperties"]["Add"] = r600_device_properties(rom_path=rom_path) if r600 else {}
     c["DeviceProperties"]["Delete"] = {}
     return c
+
+
+# --- SnowBridge: VIM's paravirtual GL device (PCI 15ad:0405) ----------------------------------------
+# VIM injects its kexts through OpenCore (scripts/build-opengl-firmware.py); the installed disk is untouched.
+VIM_PREBUILT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..",
+                            "third_party", "vim", "prebuilt", "PassthroughOpenGL")
+VIM_KERNEL = {"sl": 10, "lion": 11}
+VIM_DIR = {"sl": "snowleopard", "lion": "lion"}
+VIM_MODEL = "Intel HD Graphics 3000"  # period profile that VMsvga2 publishes as `model` (as in VIM)
+VIM_NAMES = ("VMsvga2", "VMsvga2Accel")
+
+
+def _vim_kexts(os_name):
+    return os.path.join(VIM_PREBUILT, VIM_DIR[os_name], "Kernel")
+
+
+def install_vim_kexts(dest, os_name, gpu_presentation=False):
+    """Copy the prebuilt kexts into <esp>/EFI/OC/Kexts, applying VIM's personality edits."""
+    src = _vim_kexts(os_name)
+    for name in VIM_NAMES:
+        shutil.copytree(os.path.join(src, name + ".kext"), os.path.join(dest, name + ".kext"))
+    p = os.path.join(dest, "VMsvga2.kext", "Contents", "Info.plist")
+    info = plistlib.load(open(p, "rb"))
+    info["IOKitPersonalities"]["VMsvga2"]["IOHardwareModel"] = VIM_MODEL
+    # keep Apple's AGPMController from attaching AGPM to our framebuffer (WindowServer/IOGraphics deadlock;
+    # see third_party/vim/scripts/build-opengl-firmware.py claim_agpm_enabler)
+    info["IOKitPersonalities"]["VIMClaimAGPMEnabler"] = {
+        "CFBundleIdentifier": info["CFBundleIdentifier"], "IOClass": "IOService",
+        "IOProviderClass": "IOPlatformPluginDevice", "IONameMatch": "AGPMEnabler", "IOProbeScore": 1000}
+    plistlib.dump(info, open(p, "wb"))
+    p = os.path.join(dest, "VMsvga2Accel.kext", "Contents", "Info.plist")
+    info = plistlib.load(open(p, "rb"))
+    # AccelCaps (CoreGraphics only loads a GL engine for the compositor with bit 0).  VIM ships 15 (+bit 4 "native
+    # page-flip primary") and VIMDirectGLGPUPresentation=True: the *host app* then owns the primary and scans it out
+    # of GPU memory.  The Linux executor has no such display path, so by default we keep the "completed CPU-primary
+    # publication path" (AccelCaps 11, no GPU presentation): the compositor's frame is read back into VRAM and
+    # published with UPDATE, which QEMU scans out.  --gpu-presentation restores VIM's values (Lion then shows a
+    # frozen boot console: measured).
+    info["IOKitPersonalities"]["VMsvga2Accel"].update(
+        AccelCaps=15 if gpu_presentation else 11, VIMDirectGLCompositor=True,
+        VIMDirectGLGPUPresentation=bool(gpu_presentation))
+    plistlib.dump(info, open(p, "wb"))
+
+
+def add_vim(c, os_name):
+    k = VIM_KERNEL[os_name]
+    c["Kernel"]["Add"] = []
+    for name in VIM_NAMES:
+        c["Kernel"]["Add"].append({
+            "Arch": "x86_64", "BundlePath": name + ".kext", "Comment": "SnowBridge " + name,
+            "Enabled": True, "ExecutablePath": "Contents/MacOS/" + name,
+            "PlistPath": "Contents/Info.plist", "MaxKernel": "%d.99.99" % k, "MinKernel": "%d.0.0" % k})
+    # VMsvga2 links IOGraphicsFamily, which is not part of the installed OS's prelinked kernelcache
+    # ("library kext com.apple.iokit.IOGraphicsFamily not found"): force-inject the OS's own copy (VIM does the same).
+    # SL 10.6 / Lion keep it as a flat bundle (Info.plist and the binary at the top level).
+    c["Kernel"].setdefault("Force", [])
+    c["Kernel"]["Force"] = [e for e in c["Kernel"]["Force"] if e.get("Identifier") != "com.apple.iokit.IOGraphicsFamily"]
+    c["Kernel"]["Force"].append({
+        "Arch": "x86_64", "BundlePath": "System/Library/Extensions/IOGraphicsFamily.kext",
+        "Comment": "Native OS X dependency of VMsvga2", "Enabled": True, "ExecutablePath": "IOGraphicsFamily",
+        "Identifier": "com.apple.iokit.IOGraphicsFamily", "PlistPath": "Info.plist",
+        "MaxKernel": "%d.99.99" % k, "MinKernel": "%d.0.0" % k})
+    if os_name == "sl":
+        # XNU 1504's 250 ms lock/TLB deadline is too short for a synchronous GL exit (VIM): use 1 s
+        nv = c["NVRAM"]["Add"]["7C436110-AB2A-4BBB-A880-FE41995C9F82"]
+        if "slto_us=" not in nv["boot-args"]:
+            nv["boot-args"] += " slto_us=1000000"
 
 
 def dump(cfg, path):
