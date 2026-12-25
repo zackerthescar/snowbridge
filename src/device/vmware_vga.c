@@ -66,6 +66,7 @@ struct vmsvga_state_s {
     bool legacy_panel_irq_enabled;
     bool legacy_panel_large_scanout;
     PCIDevice *legacy_panel_pci;
+    void *sb_present; /* SnowBridge: struct SBPresent */
     uint32_t passthrough_opengl_next;
     uint64_t passthrough_opengl_epoch;
     struct VIMPassthroughOpenGLNotify *passthrough_opengl_notifications[256];
@@ -1875,6 +1876,91 @@ static const MemoryRegionOps vmsvga_io_ops = {
     },
 };
 
+/* SnowBridge: executor -> device presentation hook (docs/executor.md).  The library may export
+ *   void SBDisplayRegister(void *vram, size_t bytes, void (*dirty)(void *opaque, uint64_t offset,
+ *                          uint32_t pitch, uint32_t w, uint32_t h), void *opaque);
+ * It then copies compositor output (BGRA rows) into guest VRAM itself and calls dirty() from ITS thread.
+ * dirty() must not touch device state directly: it coalesces the rectangle and schedules a BH (BQL). */
+typedef void (*SBDisplayDirty)(void *opaque, uint64_t offset, uint32_t pitch, uint32_t w, uint32_t h);
+typedef void (*SBDisplayRegisterFn)(void *vram, size_t bytes, SBDisplayDirty dirty, void *opaque);
+struct SBPresent {
+    struct vmsvga_state_s *s;
+    QEMUBH *bh;
+    QemuMutex lock;
+    bool pending;
+    uint32_t x0, y0, x1, y1, pitch;
+    SBDisplayRegisterFn reg;
+};
+static void sb_present_bh(void *opaque)
+{
+    struct SBPresent *p = opaque;
+    qemu_mutex_lock(&p->lock);
+    bool pending = p->pending;
+    uint32_t x0 = p->x0, y0 = p->y0, x1 = p->x1, y1 = p->y1, pitch = p->pitch;
+    p->pending = false;
+    qemu_mutex_unlock(&p->lock);
+    if (pending && p->s->enable && p->s->config) {
+        DisplaySurface *surface = qemu_console_surface(p->s->vga.con);
+        if (pitch != vmsvga_framebuffer_pitch(p->s)) {
+            /* The library wrote rows with a pitch other than the mode's: do not trust x/y, refresh everything */
+            vmsvga_update_rect(p->s, 0, 0, surface_width(surface), surface_height(surface));
+        } else {
+            vmsvga_update_rect(p->s, x0, y0, x1 - x0, y1 - y0);
+        }
+    }
+}
+static void sb_present_dirty(void *opaque, uint64_t offset, uint32_t pitch, uint32_t w, uint32_t h)
+{
+    struct SBPresent *p = opaque;
+    if (!pitch || !w || !h) {
+        return;
+    }
+    uint32_t y = offset / pitch, x = (offset % pitch) / 4;
+    qemu_mutex_lock(&p->lock);
+    if (p->pending && p->pitch != pitch) {
+        x = 0; y = 0; w = UINT16_MAX; h = UINT16_MAX; /* pitch changed within a batch: force a full refresh */
+    }
+    p->pitch = pitch;
+    if (!p->pending) {
+        p->x0 = x; p->y0 = y; p->x1 = x + w; p->y1 = y + h; p->pending = true;
+    } else {
+        p->x0 = MIN(p->x0, x); p->y0 = MIN(p->y0, y);
+        p->x1 = MAX(p->x1, x + w); p->y1 = MAX(p->y1, y + h);
+    }
+    qemu_mutex_unlock(&p->lock);
+    qemu_bh_schedule(p->bh);
+}
+static void sb_present_register(struct vmsvga_state_s *s)
+{
+#if defined(VIM_GL_INPROCESS)
+    SBDisplayRegisterFn reg = vim_passthrough_opengl_library ?
+        (SBDisplayRegisterFn)dlsym(vim_passthrough_opengl_library, "SBDisplayRegister") : NULL;
+    if (!reg) {
+        return;
+    }
+    struct SBPresent *p = g_new0(struct SBPresent, 1);
+    p->s = s;
+    qemu_mutex_init(&p->lock);
+    p->bh = qemu_bh_new(sb_present_bh, p);
+    p->reg = reg;
+    s->sb_present = p;
+    reg(s->vga.vram_ptr, s->vga.vram_size, sb_present_dirty, p);
+#endif
+}
+/* Unregister (library contract: after reg(NULL,0,NULL,NULL) returns no dirty() is running or will run), then free. */
+static void sb_present_unregister(struct vmsvga_state_s *s)
+{
+    struct SBPresent *p = s->sb_present;
+    if (!p) {
+        return;
+    }
+    p->reg(NULL, 0, NULL, NULL);
+    s->sb_present = NULL;
+    qemu_bh_delete(p->bh);
+    qemu_mutex_destroy(&p->lock);
+    g_free(p);
+}
+
 static void pci_vmsvga_realize(PCIDevice *dev, Error **errp)
 {
     struct pci_vmsvga_state_s *s = VMWARE_SVGA(dev);
@@ -1935,6 +2021,9 @@ static void pci_vmsvga_realize(PCIDevice *dev, Error **errp)
                      &s->chip.vga.vram);
     pci_register_bar(dev, 2, PCI_BASE_ADDRESS_MEM_PREFETCH,
                      &s->chip.fifo_ram);
+    if (s->chip.passthrough_opengl_bridge) {
+        sb_present_register(&s->chip);
+    }
 }
 
 static void pci_vmsvga_exit(PCIDevice *dev)
@@ -1944,6 +2033,7 @@ static void pci_vmsvga_exit(PCIDevice *dev)
      * their QOM owner and reject this epoch when they reach the main loop.
      * Never cancel a GPU use and call that a completed backing release. */
     s->legacy_panel_irq_enabled = false;
+    sb_present_unregister(s);
     vmsvga_release_old_mode(s);
     vmsvga_passthrough_opengl_reset(s);
     if (s->passthrough_opengl_bridge) {

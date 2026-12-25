@@ -66,14 +66,34 @@ and **no 10.6.8 update was needed**. Verified live: CGL context creation and ren
   FBO clear + triangle read back correct pixels, `CGDisplayUsesOpenGLAcceleration(main)=1` (SL).
 - Lion 10.7.5 desktop with GL engine on the host GPU (`lion-gl-desktop.png`, window shadows present), glprobe as above.
 
+## Update 2026-12-25 (later)
+- ESP is an **NVMe** device now (OVMF has a driver, 10.6/10.7 have none): macOS never sees it, so no "disk not readable"
+  dialog. virtio-blk was tried first and made boot fail ("Error exiting boot services"). `ESP_VIRTIO=0` = old ide-hd.
+- Default resolution 1280x800 (OpenCore GOP + panel props); `RES=WxH` sets both (panel max 2560x1600). Verified 1280x800 on SL.
+- SL desktop at 1280x800 has window shadows (QE-style compositing works; the earlier "not QE" screenshots were an older .so).
+- **Menu-bar bug (executor side, see mails)**: 18 boots at 1280x800 (guest/work/menubar, t=130 s): AccelCaps 11: 7 blue /
+  1 grey(correct) / 1 missing; AccelCaps 15: 8 blue / 1 grey. Reference-correct bar = mean RGB ~(200,183,204); bad = (175,202,240):
+  the translucent bar blended over the flat login-blue backdrop. Does not self-heal: Finder menu click, moving a window under
+  the bar, wallpaper change, killall Dock/Finder/SystemUIServer all leave it (toggling AppleEnableMenuBarTransparency off ->
+  opaque grey, on -> blue again). Not our publication path (same at both AccelCaps).
+- **Idle host CPU ~200% (2 vCPUs at 100%) is NOT ours**: identical with VIM=0 (stock VGA, stock QEMU 11.1.2).
+  Guest reports 99.5% idle, LAPIC timer is a long one-shot, interrupt rates are low, vCPU threads almost never sleep
+  (voluntary ctxt switches ~1/s) => the SL 10.6.3 idle loop does not HLT under KVM. Tried without effect: `-cpu ...,-monitor`
+  (CPU_EXTRA env knob in run.sh), boot-arg `idlehalt=1`; `-hypervisor` panics AppleIntelCPUPowerManagement ("Unsupported CPU");
+  OpenCore Kernel.Block of AppleIntelCPUPowerManagement does not work (SL loads an mkext, Strategy Exclude corrupts it ->
+  panic). Untested remedy: remove AppleIntelCPUPowerManagement(+Client).kext from /System/Library/Extensions in the guest and
+  rebuild the mkext (`kextcache -m`). Host-side halt_poll_ns is 200000 (default).
+- Lion 10.7.5 with the current .so, default CPU-primary path: desktop at 1280x800 with translucent menu bar + shadows,
+  `rendering error 500` count 0 (executor's glHint fix), glprobe renders on the RTX 4090, typing reaches the guest (one
+  dropped key in "hello" at 0.1 s/key: guest input lag). `GPU_PRESENT=1` (VIM AccelCaps 15 + GPU presentation + the
+  `SBDisplayRegister` hook): Lion still stays on the boot console after >3 min => the executor's present path is not
+  delivering dirty() yet; default stays CPU-primary.
+- `SBDisplayRegister` hook: unregisters on unrealize, validates pitch (DESIGN.md "Display presentation hook").
+
 ## Open / not working
-- **Quartz Extreme on SL is NOT confirmed**: desktop has opaque menu bar and no window shadows (unlike
-  KiloScale/docs/screenshots/snow-leopard-desktop.jpg), `system_profiler` shows no QE line; apps (Chess, glprobe) are
-  GPU-accelerated and CG says the display uses GL acceleration. opencl's VM reported shadows with the same payload; not
-  reproduced on this overlay (tried AccelCaps 11/15, with/without MAX_VRAM env). Needs WindowServer-side tracing.
-- Lion logs one `CoreAnimation: rendering error 500` at login; desktop works.
-- Resolution stays 1024x768 (OpenCore `Resolution`; the device panel properties are 1280x800).
-- "The disk you inserted was not readable" dialog at login = the OpenCore ESP disk (GPT/FAT32) seen by macOS; harmless.
-- SL sshd race (launchd does not bind :22 for ~1-2 min): `/Library/LaunchDaemons/com.kiloscale.sshfix.plist` in my
-  `guest/images/sl.qcow2` overlay was improved (two unload/load passes at +25 s/+40 s). Wait ~100 s after boot before ssh.
-- Phase 2 (zero-copy VRAM/RAM import, Mach export) is not implemented; those caps are not advertised.
+- SL menu bar blue (see above; executor).
+- GPU_PRESENT=1 path not functional yet (needs executor-side presentation).
+- SL idle CPU (generic, see above).
+- SL sshd race: wait ~100 s after boot; `/Library/LaunchDaemons/com.kiloscale.sshfix.plist` in my sl overlay does two
+  unload/load passes (+25 s / +40 s).
+- Phase 2 (zero-copy VRAM/RAM import, Mach export) not implemented; those caps are not advertised.

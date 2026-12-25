@@ -36,7 +36,10 @@ OSK="ourhardworkbythesewordsguardedpleasedontsteal(c)AppleComputerInc"
 if [ "${VIM:-1}" = 1 ]; then
     QEMU=${QEMU:-$ROOT/.build/qemu-build/qemu-system-x86_64}
     ESP=$IMG/opencore-$OSNAME-vim.img
-    VIMARG=--vim
+    # RES=WxH: firmware (OpenCore GOP) mode the guest starts in + panel the device advertises (max 2560x1600)
+    if [ -n "${RES:-}" ]; then PANEL_W=${RES%x*}; PANEL_H=${RES#*x}; fi
+    PANEL_W=${PANEL_W:-1280}; PANEL_H=${PANEL_H:-800}
+    VIMARG="--vim --resolution ${PANEL_W}x${PANEL_H}@32"
 else
     QEMU=${QEMU:-qemu-system-x86_64}
     ESP=$IMG/opencore-$OSNAME.img
@@ -46,9 +49,13 @@ fi
 [ -f "$DISK" ] || qemu-img create -f qcow2 "$DISK" 60G
 [ -f "$VARS" ] || cp "$OVMF_FD/OVMF_VARS.fd" "$VARS" && chmod u+w "$VARS"
 
+# The OpenCore ESP is firmware-only: as NVMe (OVMF has a driver, 10.6/10.7 have none; virtio-blk made ExitBootServices fail) it is invisible to the guest, so
+# macOS never shows "The disk you inserted was not readable".  VIM=0 keeps the old ide-hd.
+if [ "${VIM:-1}" = 1 ] && [ "${ESP_VIRTIO:-1}" = 1 ]; then ESP_DEV="nvme,drive=esp,serial=SBFIRMWAREESP,bootindex=0,addr=0x7"
+else ESP_DEV="ide-hd,drive=esp,bus=ide.0,bootindex=0"; fi
 args=(
   -enable-kvm -machine q35,accel=kvm
-  -cpu Penryn,vendor=GenuineIntel,+invtsc,vmware-cpuid-freq=on,kvm=on
+  -cpu Penryn,vendor=GenuineIntel,+invtsc,vmware-cpuid-freq=on,kvm=on${CPU_EXTRA:-}
   -smp "$SMP",cores="$SMP" -m "$MEM"
   -global ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off
   -device isa-applesmc,osk="$OSK"
@@ -56,7 +63,7 @@ args=(
   -drive if=pflash,format=raw,readonly=on,file="$OVMF_FD/OVMF_CODE.fd"
   -drive if=pflash,format=raw,file="$VARS"
   -drive if=none,id=esp,format=raw,file="$ESP"
-  -device ide-hd,drive=esp,bus=ide.0,bootindex=0
+  -device "$ESP_DEV"
   -drive if=none,id=hd0,format=qcow2,file="$DISK",discard=unmap
   -device ide-hd,drive=hd0,bus=ide.1,bootindex=1
   -device usb-ehci,id=ehci,addr=0x2 -device usb-kbd,bus=ehci.0 -device usb-tablet,bus=ehci.0
@@ -78,7 +85,8 @@ if [ "${VIM:-1}" = 1 ]; then
   # Reference: VIMSession.m ("-vga vmware", vmware-svga.passthrough-opengl-bridge=on, vgamem_mb=512, panel w/h/scale).
   # GL_LIB = in-process executor (ABI 2); empty => no executor, the guest sees no GL stream (2D only).
   GL_LIB=${GL_LIB-$(for c in "$ROOT/.build/host/libsnowbridge-host.so"; do [ -f "$c" ] && echo "$c"; done)}
-  svga="vmware-svga,addr=${SVGA_ADDR:-0x4},passthrough-opengl-bridge=on,vgamem_mb=${VGAMEM_MB:-512},passthrough-opengl-panel-width=${PANEL_W:-1280},passthrough-opengl-panel-height=${PANEL_H:-800}"
+  # RES=WxH: OpenCore/GOP firmware mode (what the guest starts in) and the panel the device advertises (<=2560x1600)
+  svga="vmware-svga,addr=${SVGA_ADDR:-0x4},passthrough-opengl-bridge=on,vgamem_mb=${VGAMEM_MB:-512},passthrough-opengl-panel-width=${PANEL_W},passthrough-opengl-panel-height=${PANEL_H}"
   # VIM caps the advertised VRAM for Snow Leopard (its GL compositor converts MB->bytes in 32 bits)
   [ "$OSNAME" = sl ] && [ -n "${VIM_PASSTHROUGH_OPENGL_MAX_VRAM_MB-2047}" ] && export VIM_PASSTHROUGH_OPENGL_MAX_VRAM_MB=${VIM_PASSTHROUGH_OPENGL_MAX_VRAM_MB-2047}
   [ -n "$GL_LIB" ] && svga+=",gl-library=$GL_LIB"

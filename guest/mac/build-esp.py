@@ -73,6 +73,7 @@ def main():
                     help="SnowBridge: inject VIM's VMsvga2/VMsvga2Accel kexts (PCI 15ad:0405 paravirtual GL device)")
     ap.add_argument("--gpu-presentation", action="store_true",
                     help="with --vim: VIM's AccelCaps=15 + VIMDirectGLGPUPresentation (needs a host display consumer)")
+    ap.add_argument("--resolution", default="1024x768@32", help="OpenCore GOP mode, e.g. 1280x800@32")
     ap.add_argument("--arch32", action="store_true", help="force i386 kernel")
     ap.add_argument("--picker", default="Builtin")
     ap.add_argument("--timeout", type=int, default=0)
@@ -89,7 +90,7 @@ def main():
     ba = a.boot_args or ("-v keepsyms=1 debug=0x100 %s" %
                          ("arch=i386" if a.arch32 else "arch=x86_64"))
     cfg = oc_config.build(sample, os_name=a.os, boot_args=ba, r600=a.r600, rom_path=(a.rom if a.r600 and os.path.exists(a.rom) else None),
-                          picker=a.picker, timeout=a.timeout, smbios=a.smbios)
+                          picker=a.picker, timeout=a.timeout, smbios=a.smbios, resolution=a.resolution)
 
     if a.vim:
         oc_config.add_vim(cfg, a.os)

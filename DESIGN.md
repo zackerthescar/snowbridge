@@ -25,3 +25,10 @@ Ported from Virtual Intel Mac (VIM, MIT, `third_party/vim`), whose host side onl
 ## Images
 `guest/images/base/*.qcow2` are READ-ONLY base images. Always work on a qcow2 overlay
 (`qemu-img create -f qcow2 -b base/sl.qcow2 -F qcow2 X.qcow2`). ~/Projects/KiloScale is read-only reference: never write there.
+
+## Display presentation hook (device <-> executor, optional)
+After realize the device dlsym()s `SBDisplayRegister(void *vram, size_t bytes, void (*dirty)(void *opaque, uint64_t offset, uint32_t pitch, uint32_t w, uint32_t h), void *opaque)`
+from the executor `.so` (absent => no hook). The library may write BGRA rows into guest VRAM itself and call `dirty()` from any
+thread; `dirty()` only coalesces the rectangle and schedules a BH, which calls `vmsvga_update_rect` under the BQL (a pitch that
+differs from the mode's pitch forces a full refresh). On unrealize the device calls `SBDisplayRegister(NULL,0,NULL,NULL)`; after
+it returns the library must not call `dirty()` again or touch `vram`. Used for the VIM "GPU presentation" path (`GPU_PRESENT=1`).

@@ -32,6 +32,7 @@ static const char *vmsvga_gl_library_path(void)
 static const struct VIMGLInprocessAPI *vim_passthrough_opengl_inprocess;
 static const struct VIMGLBackingNotifyAPI *vim_passthrough_opengl_backing_notify;
 static gsize vim_passthrough_opengl_inprocess_initialized;
+static void *vim_passthrough_opengl_library;
 static void vmsvga_gl_load_inprocess(const char *path)
 {
     if (g_once_init_enter(&vim_passthrough_opengl_inprocess_initialized)) {
@@ -45,6 +46,7 @@ static void vmsvga_gl_load_inprocess(const char *path)
         if (api && api->version == VIM_GL_INPROCESS_ABI && api->bytes == sizeof(*api) &&
             api->open && api->read && api->write && api->readv && api->writev && api->shutdown && api->close) {
             vim_passthrough_opengl_inprocess = api;
+            vim_passthrough_opengl_library = library;
             VIMGLGetBackingNotifyAPI get_notify = (VIMGLGetBackingNotifyAPI)
                 dlsym(library, "VIMPassthroughOpenGLBackingNotifyGetAPI");
             const struct VIMGLBackingNotifyAPI *notify = get_notify ?
