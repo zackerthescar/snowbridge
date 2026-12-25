@@ -73,6 +73,32 @@ static void t_texture2d(struct W *w, uint32_t c)
     expect_no_error(w, c, "texture2d");
     w_op(w, c, DG_OP_disable, GL_TEXTURE_2D, 0, 0, 0);
 }
+static void t_texture_zero_init(struct W *w, uint32_t c)
+{
+    /* storage defined without data must read as zero (no stale GPU memory of earlier textures / other guest processes) */
+    setup2d(w, c); clear(w, c, 1, 0, 1);
+    for (int round = 0; round < 3; ++round) {
+        uint32_t a = w_gen1(w, c, DG_OP_gen_textures);
+        w_op(w, c, DG_OP_bind_texture, GL_TEXTURE_2D, a, 0, 0);
+        uint8_t big[64 * 64 * 4]; memset(big, 0xA5, sizeof big);          /* fill the allocator with a recognisable pattern */
+        struct pk p; pk_init(&p); p.a[0] = GL_TEXTURE_2D; p.a[2] = GL_RGBA8; p.a[3] = 64; p.a[4] = 64; p.a[6] = GL_RGBA; p.a[7] = GL_UNSIGNED_BYTE;
+        pk_ptr(&p, 8, big, sizeof big); pk_send(w, DG_OP_tex_image2D, c, 0, &p, NULL);
+        struct pk d; pk_init(&d); d.a[0] = 1; uint32_t names[1] = { a }; pk_ptr(&d, 1, names, sizeof names); pk_send(w, DG_OP_delete_textures, c, 0, &d, NULL);
+        uint32_t b = w_gen1(w, c, DG_OP_gen_textures);
+        w_op(w, c, DG_OP_bind_texture, GL_TEXTURE_2D, b, 0, 0);
+        w_op(w, c, DG_OP_tex_parameteri, GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST, 0);
+        w_op(w, c, DG_OP_tex_parameteri, GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST, 0);
+        struct pk q; pk_init(&q); q.a[0] = GL_TEXTURE_2D; q.a[2] = GL_RGBA8; q.a[3] = 64; q.a[4] = 64; q.a[6] = GL_RGBA; q.a[7] = GL_UNSIGNED_BYTE;
+        pk_send(w, DG_OP_tex_image2D, c, 0, &q, NULL);                    /* no pixels */
+        w_op(w, c, DG_OP_enable, GL_TEXTURE_2D, 0, 0, 0);
+        w_op(w, c, DG_OP_tex_envi, GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE, 0);
+        w_op(w, c, DG_OP_color4f, A_f(1), A_f(1), A_f(1), A_f(1));
+        clear(w, c, 1, 0, 1); quad(w, c, 1, 1); read_back(w, c);
+        CHECK_PX(32, 24, 0, 0, 0, "fresh texture storage reads zero");
+        w_op(w, c, DG_OP_disable, GL_TEXTURE_2D, 0, 0, 0);
+    }
+    expect_no_error(w, c, "texture zero init");
+}
 static void t_rectangle_bgra(struct W *w, uint32_t c)
 {
     setup2d(w, c); clear(w, c, 0, 0, 0);
@@ -622,6 +648,7 @@ int main(int argc, char **argv)
     t_iosurface_texture(&w, c);
     t_iosurface_write_paths(&w, c);
     t_native_renderers(&w, c);
+    t_texture_zero_init(&w, c);
     t_present_mirror(&w, c, lib);
     t_read_rect(&w, c);
     t_renderer_memory(&w, c);

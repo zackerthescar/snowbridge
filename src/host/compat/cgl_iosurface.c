@@ -387,6 +387,27 @@ void sb_hook_glDeleteTextures(GLsizei n, const GLuint *names)
     if (n > 0 && names) for (GLsizei i = 0; i < n; ++i) { struct SBSurfaceBinding *b = current_binding(names[i]); if (b) detach_binding(b); sb_texattr_forget(names[i]); }
     glDeleteTextures(n, names);
 }
+/* New storage defined without data must not expose whatever the driver/GPU allocator left in it (stale pixels of other guest
+ * processes' textures).  Zero it, when no PBO supplies the data.  glClearTexImage when present, else an upload of zeros. */
+static void sb_zero_new_level(GLenum target, GLint level, GLsizei w, GLsizei h, GLenum format, GLenum type)
+{
+    if (w <= 0 || h <= 0 || getenv("SNOWBRIDGE_GL_NO_ZERO_TEXTURES")) return;
+    GLint pbo = 0; glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &pbo); if (pbo) return;
+    GLenum bind = target == GL_TEXTURE_RECTANGLE ? GL_TEXTURE_BINDING_RECTANGLE : target == GL_TEXTURE_2D ? GL_TEXTURE_BINDING_2D : 0;
+    if (!bind) return;                                                    /* cube faces / proxies / others: not cleared */
+    GLint tex = 0; glGetIntegerv(bind, &tex); if (!tex) return;
+    typedef void (*clear_fn)(GLuint, GLint, GLenum, GLenum, const void *);
+    static clear_fn clear_tex; static int looked;
+    if (!looked) { clear_tex = (clear_fn)eglGetProcAddress("glClearTexImage"); looked = 1; }
+    GLenum prior = glGetError(); (void)prior;
+    if (clear_tex) { clear_tex((GLuint)tex, level, format, type, NULL); if (!glGetError()) return; }
+    size_t bpp = sb_pixel_bytes(format, type); if (!bpp || bpp > 16 || (size_t)w * (size_t)h > (64u << 20)) return;
+    void *z = calloc((size_t)w * (size_t)h, bpp); if (!z) return;
+    struct pixstate st; pix_save(&st, 1);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0); glPixelStorei(GL_UNPACK_ALIGNMENT, 1); glPixelStorei(GL_UNPACK_SKIP_ROWS, 0); glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+    glTexSubImage2D(target, level, 0, 0, w, h, format, type, z);
+    pix_restore(&st); glGetError(); free(z);
+}
 void sb_hook_glTexImage2D(GLenum target, GLint level, GLint internal, GLsizei w, GLsizei h, GLint border,
     GLenum format, GLenum type, const void *pixels)
 {
@@ -395,6 +416,7 @@ void sb_hook_glTexImage2D(GLenum target, GLint level, GLint internal, GLsizei w,
     struct sb_rb rb; if (sb_rb_begin(0, format, type, &rb)) return;
     glTexImage2D(target, level, internal, w, h, border, format, type, pixels);
     sb_rb_end(&rb);
+    if (!pixels) sb_zero_new_level(target, level, w, h, format, type);
 }
 void sb_hook_glTexSubImage2D(GLenum target, GLint level, GLint x, GLint y, GLsizei w, GLsizei h,
     GLenum format, GLenum type, const void *pixels)
