@@ -224,10 +224,12 @@ def add_vim(c, os_name):
         "Identifier": "com.apple.iokit.IOGraphicsFamily", "PlistPath": "Info.plist",
         "MaxKernel": "%d.99.99" % k, "MinKernel": "%d.0.0" % k})
     if os_name == "sl":
-        # XNU 1504's 250 ms lock/TLB deadline is too short for a synchronous GL exit (VIM): use 1 s
+        # XNU 1504's 250 ms lock/TLB deadline is short for a synchronous GL exit (VIM uses 1 s).  But the kernel keeps
+        # LockTimeOutTSC = timeout * TSC rate in 32 bits, and our guest sees the host TSC: at 4.4 GHz, 1 s wraps to
+        # 105026708 cycles = 24 ms (read with dtrace; caused spinlock panics).  750 ms fits up to a 5.7 GHz TSC.
         nv = c["NVRAM"]["Add"]["7C436110-AB2A-4BBB-A880-FE41995C9F82"]
         if "slto_us=" not in nv["boot-args"]:
-            nv["boot-args"] += " slto_us=1000000"
+            nv["boot-args"] += " slto_us=750000"
 
 
 def dump(cfg, path):

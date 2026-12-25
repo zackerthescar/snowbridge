@@ -42,7 +42,7 @@ plus the old `EPHEMERAL MEM SMP BOOT_ARGS EXTRA ...`. SL gets `VIM_PASSTHROUGH_O
   `third_party/vim/prebuilt/PassthroughOpenGL/{snowleopard,lion}/Kernel/{VMsvga2,VMsvga2Accel}.kext` into the ESP and applies
   VIM's plist edits (IOHardwareModel "Intel HD Graphics 3000", AGPM-enabler claim, AccelCaps). Extra OpenCore bits:
   `Kernel.Force` of the guest's own flat `IOGraphicsFamily.kext` (VMsvga2 otherwise fails: "library kext
-  com.apple.iokit.IOGraphicsFamily not found" - not in the installed prelinked kernelcache), `slto_us=1000000` on SL (VIM).
+  com.apple.iokit.IOGraphicsFamily not found" - not in the installed prelinked kernelcache), `slto_us=750000` on SL (see below).
 - AccelCaps: VIM ships 15 + `VIMDirectGLGPUPresentation=true` (the macOS host app scans the GPU primary out). Without
   that consumer Lion stays on the stale boot console (measured). Default here: AccelCaps 11, no GPU presentation => the
   compositor frame is read back (DG_READ_DRAWABLE) and published with UPDATE. `GPU_PRESENT=1` restores VIM's values.
@@ -116,3 +116,10 @@ and **no 10.6.8 update was needed**. Verified live: CGL context creation and ren
   a clean `env -i` test hid it). `window-test.py` now inherits `systemctl --user show-environment` (X11 on a private Xvfb),
   `wayland-smoke.py` boots the launcher on a headless weston (the GTK Wayland backend). Audio (if added): pipewire/pa,
   tested the same way.
+
+## SL spinlock panics: `slto_us` overflow (2026-12-25)
+VIM's `slto_us=1000000` wraps XNU 1504's 32-bit `LockTimeOutTSC` when the guest TSC is >= 4.3 GHz. Measured in the guest
+(`sudo dtrace -qn 'BEGIN{printf("%u",*(uint32_t*)&\`LockTimeOutTSC);exit(0);}'`): 1000000 -> 105026708 cycles (24 ms at
+4.4 GHz, a tenth of Apple's default); 750000 -> 3299995503 (750 ms). Now 750000. Likely cause of the rare
+"Spinlock acquisition timed out" panic in `_pmap_enter` (1 in ~40 boots); the rate after the fix has not been measured.
+Lion sets no `slto_us` (default 250 ms fits).
