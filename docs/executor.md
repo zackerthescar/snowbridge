@@ -188,3 +188,25 @@ glCopyTexImage2D (zeroed level, then CopyTexSubImage of the in-bounds part).  A 
 is queued asynchronously.  Not covered: multisample textures, glTexBuffer, immutable glBufferStorage, OpenCL buffers/images (opencl executor),
 and VIM's retained-surface pool, whose contents are retained by design within a boot namespace.
 Tests: render.c `t_texture_zero_init` (fails with the pattern 0xA5 when disabled), `t_renderbuffer_zero_init`.
+
+### Zero-init method and cost (measured, NVIDIA RTX 4090)
+2D/RECT colour levels are zeroed by uploading zeros from a persistent all-zero thread-local scratch buffer (`SNOWBRIDGE_GL_ZERO_MODE=clear`
+forces glClearTexImage).  Reason: after a GPU-side clear (or a PBO copy) NVIDIA ran later glTexSubImage2D uploads into the texture 25-40% slower
+(bench.c "tex_sub_image2D 32x32": 1.2 M/s without, 0.87 M/s with glClearTexImage, 0.72 M/s with a zero PBO, 1.2 M/s with the CPU zero upload).
+Define cost with the CPU upload: 4.3 us (256x256), 116 us (1024x768).  glBufferData(NULL) orphaning adds 0.7 us (4 KB), 1.5 us (64 KB), 11.7 us (1 MB) CPU
+(tests/host-gl/bufbench.c); the clear itself is queued on the GPU.
+### Cross-process stale frames
+Host side is clean (render.c `t_no_stale_frames`: new connection's drawables of 4 kinds and a same-key retained surface read zero after another
+stream painted and closed).  Frames seen by a fresh guest window that only calls flushBuffer come from guest-side window backing memory recycled by the
+kext/IOSurface allocator without zeroing (the device has no GMR/surface-define command to hook).
+
+## Client-wait bounds (vCPU wedge protection)
+The in-process client of a stream is a QEMU vCPU thread.  `passthrough-opengl-memory-stream.c`: a client wait is cancelled **only** when it is a
+provable deadlock - the client waits for reply bytes while the executor is idle waiting for request bytes and nothing is in flight, or both
+sides are blocked writing - and the deadlock persisted for `SNOWBRIDGE_GL_IO_TIMEOUT_MS` (default 2000; 0 = never cancel).  While the executor is
+*executing* a complete command (glFinish, shader compile, clFinish ...) the client waits as long as it takes (logged once after 1 s).  On cancel the
+stream is cancelled (worker exits) and the call fails with ETIMEDOUT; the device then closes the stream.  Tests: tests/host-gl/timeout.c (a 3.5 s executing
+command with a 0.7 s timeout completes; a half request + read is cancelled after ~1.4 s; the dead stream fails fast; a new stream works;
+`SNOWBRIDGE_TEST_SLOW_FINISH_MS` is a test-only delay for DG_OP_finish).
+Inline mode (`VIM_PASSTHROUGH_OPENGL_INLINE=1`) is **ignored** on Linux unless `SNOWBRIDGE_ALLOW_INLINE=1` (it runs the executor on the vCPU thread, has unbounded
+waits, and cannot move an open glBegin between vCPUs).

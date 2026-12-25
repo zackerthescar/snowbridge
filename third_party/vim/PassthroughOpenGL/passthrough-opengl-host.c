@@ -3133,7 +3133,10 @@ static int DGInterpret(struct DGInterpreter *s,int fd,struct DGMessage *m)
     /* Safety net on top of the per-call hooks: ANY write-capable command marks the IOSurface textures attached to the bound draw
      * FBO of the context that executed it as GPU-dirty (display lists, instanced/base-vertex draws, clear-buffer, imaging,
      * VIM-internal copies ...). */
-    uint32_t op=m->op;int r=DGInterpretObserved(s,fd,m);
+    uint32_t op=m->op;
+    {static int slow=-1;if(slow<0){const char *e=getenv("SNOWBRIDGE_TEST_SLOW_FINISH_MS");slow=e?atoi(e):0;}
+     if(slow>0&&op==DG_OP_finish)usleep((useconds_t)slow*1000);}   /* test hook: an artificially long executing command */
+    int r=DGInterpretObserved(s,fd,m);
     if(SBOpMayWrite(op))sb_iosurface_note_draw_after();
     return r;
 }
@@ -3351,7 +3354,13 @@ static pthread_once_t dg_inprocess_config_once=PTHREAD_ONCE_INIT;
 static int dg_inprocess_config_error;
 static int dg_inprocess_inline;
 static void DGInprocessConfigure(void)
-{dg_inprocess_config_error=DGConfigureHost();dg_inprocess_inline=getenv("VIM_PASSTHROUGH_OPENGL_INLINE") && !strcmp(getenv("VIM_PASSTHROUGH_OPENGL_INLINE"),"1");}
+{dg_inprocess_config_error=DGConfigureHost();dg_inprocess_inline=getenv("VIM_PASSTHROUGH_OPENGL_INLINE") && !strcmp(getenv("VIM_PASSTHROUGH_OPENGL_INLINE"),"1");
+#ifdef __linux__
+    /* Inline mode runs the executor on the guest vCPU thread with unbounded waits and cannot migrate an open glBegin between vCPUs: refuse it
+     * unless explicitly allowed (SNOWBRIDGE_ALLOW_INLINE=1, e.g. single-vCPU research runs). */
+    if(dg_inprocess_inline&&!getenv("SNOWBRIDGE_ALLOW_INLINE")){fprintf(stderr,"snowbridge-gl: VIM_PASSTHROUGH_OPENGL_INLINE ignored (set SNOWBRIDGE_ALLOW_INLINE=1 to force)\n");dg_inprocess_inline=0;}
+#endif
+}
 static void DGInprocessServe(struct DGMemoryStream *stream)
 {dg_memory_host_stream=stream;DGServe((void *)(intptr_t)-1);dg_memory_host_stream=NULL;}
 static void *DGInprocessOpen(void)

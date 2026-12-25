@@ -26,6 +26,7 @@ struct DGMemoryStream {
     pthread_cond_t readable[2],writable[2];
     struct DGMemoryRing ring[2];
     unsigned refs,closed,cancelled,client_closed,worker_finished;
+    unsigned server_blocked_reading,server_blocked_writing,slow_logged;   /* SnowBridge: server-side wait state, see DGMemoryVectorIO */
     DGMemoryWorker worker;
 };
 static pthread_mutex_t dg_memory_count_lock=PTHREAD_MUTEX_INITIALIZER;
@@ -84,6 +85,41 @@ fail:
     pthread_mutex_lock(&dg_memory_count_lock);--dg_memory_count;
     pthread_mutex_unlock(&dg_memory_count_lock);errno=error;return NULL;
 }
+#ifdef __linux__
+#include <time.h>
+#include <stdio.h>
+/* SnowBridge: the CLIENT side of a stream is a QEMU vCPU thread.  A guest that leaves an exchange half-finished (partial request,
+ * a read without a request, a second request while one is outstanding ...) must not wedge that vCPU for ever (the guest kernel then
+ * panics in pmap_flush_tlbs: a CPU that does not answer IPIs).  But a legitimately long command (glFinish, clFinish on a 60 s kernel,
+ * shader compile) must never be cut short.  So a client wait is cancelled ONLY when it is provably a deadlock: the client waits for
+ * reply bytes while the executor is idle waiting for request bytes and no request is in flight (or both sides are blocked writing).
+ * While the executor is executing, the client waits indefinitely (logged once after 1 s).  The deadlock must persist for
+ * SNOWBRIDGE_GL_IO_TIMEOUT_MS (default 2000, 0 = never cancel).  On cancel: stream cancelled (worker exits), call fails with ETIMEDOUT. */
+static long dg_io_timeout_ms(void){static long v=-2;if(v==-2){const char *e=getenv("SNOWBRIDGE_GL_IO_TIMEOUT_MS");v=e?atol(e):2000;}return v;}
+static int DGMemoryWaitX(struct DGMemoryStream *s,pthread_cond_t *cond,int server,int writing)
+{
+    if(server){
+        unsigned *flag=writing?&s->server_blocked_writing:&s->server_blocked_reading;
+        ++*flag;int e=pthread_cond_wait(cond,&s->lock);--*flag;return e;
+    }
+    long ms=dg_io_timeout_ms();if(ms<=0)return pthread_cond_wait(cond,&s->lock);
+    struct timespec dl;clock_gettime(CLOCK_REALTIME,&dl);
+    long slice=ms<1000?ms:1000;                                    /* re-evaluate at least once per second */
+    dl.tv_sec+=slice/1000;dl.tv_nsec+=(slice%1000)*1000000L;if(dl.tv_nsec>=1000000000L){dl.tv_sec++;dl.tv_nsec-=1000000000L;}
+    int e=pthread_cond_timedwait(cond,&s->lock,&dl);
+    if(e!=ETIMEDOUT)return e;
+    struct DGMemoryRing *request=&s->ring[0];
+    int idle_server=writing?s->server_blocked_writing:(s->server_blocked_reading&&!request->used&&!request->borrowed_remaining);
+    struct timespec now;clock_gettime(CLOCK_MONOTONIC,&now);
+    /* track how long the deadlock has persisted */
+    static __thread struct timespec since;static __thread struct DGMemoryStream *since_stream;
+    if(since_stream!=s||!idle_server){since_stream=idle_server?s:NULL;since=now;}
+    if(idle_server&&(now.tv_sec-since.tv_sec)*1000L+(now.tv_nsec-since.tv_nsec)/1000000L>=ms){since_stream=NULL;return ETIMEDOUT;}
+    if(!idle_server&&!s->slow_logged){s->slow_logged=1;fprintf(stderr,"snowbridge-gl: a guest request has been executing for more than 1 s (long command); not cancelling\n");}
+    return 0;                                                       /* spurious wake-up: the caller re-checks its condition */
+}
+#define DG_WAIT(cond,writing_) DGMemoryWaitX(s,(cond),server,(writing_))
+#endif
 static ssize_t DGMemoryVectorIO(struct DGMemoryStream *s,int server,int writing,const struct iovec *v,int count)
 {
     if(!s || count<0 || count>1024 || (count && !v)){errno=EINVAL;return -1;}
@@ -94,11 +130,14 @@ static ssize_t DGMemoryVectorIO(struct DGMemoryStream *s,int server,int writing,
     }
     if(!total)return 0;
     unsigned direction=writing?(server?1:0):(server?0:1);
+#ifndef __linux__
+#define DG_WAIT(cond,writing_) pthread_cond_wait((cond),&s->lock)
+#endif
     pthread_mutex_lock(&s->lock);struct DGMemoryRing *r=&s->ring[direction];
-    while(!s->closed && (writing?(r->borrowed || r->used==DG_MEMORY_RING_BYTES):
+    while(!s->closed && !s->cancelled && (writing?(r->borrowed || r->used==DG_MEMORY_RING_BYTES):
                                  (!r->used && !r->borrowed_remaining))){
-        int error=pthread_cond_wait(writing?&s->writable[direction]:&s->readable[direction],&s->lock);
-        if(error){pthread_mutex_unlock(&s->lock);errno=error;return -1;}
+        int error=DG_WAIT(writing?&s->writable[direction]:&s->readable[direction],writing);
+        if(error){if(error==ETIMEDOUT){s->cancelled=1;DGMemoryWake(s);}pthread_mutex_unlock(&s->lock);errno=error;return -1;}
     }
     if((writing && s->closed) || s->cancelled || (!writing && !r->used && !r->borrowed_remaining)){
         pthread_mutex_unlock(&s->lock);if(writing){errno=EPIPE;return -1;}return 0;
@@ -112,7 +151,8 @@ static ssize_t DGMemoryVectorIO(struct DGMemoryStream *s,int server,int writing,
         r->borrowed=v;r->borrowed_index=0;r->borrowed_offset=0;r->borrowed_remaining=total;
         pthread_cond_signal(&s->readable[direction]);int error=0;
         while(r->borrowed_remaining && !s->closed && !error)
-            error=pthread_cond_wait(&s->writable[direction],&s->lock);
+            error=DG_WAIT(&s->writable[direction],1);
+        if(error==ETIMEDOUT){s->cancelled=1;DGMemoryWake(s);}
         size_t done=total-r->borrowed_remaining;
         r->borrowed=NULL;r->borrowed_remaining=0;
         pthread_cond_broadcast(&s->writable[direction]);
