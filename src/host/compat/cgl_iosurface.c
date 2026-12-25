@@ -201,6 +201,7 @@ static struct SBSurfaceBinding *find_binding(struct sb_group *g, GLuint tex)
 }
 /* Serialises every walk/unlink/free of binding lists across streams (guest processes run on different threads). Recursive. */
 static pthread_mutex_t g_bl = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+static unsigned g_dirty_gen = 1;     /* bumped whenever a binding turns dirty or is pulled */
 static int g_ndirty;                /* bindings with dirty==1 (GPU-rendered, not yet pulled) */
 static int g_nbind;                 /* live bindings in the whole process: lets draw hooks return at once when no IOSurface texture exists */
 static void unlink_binding(struct SBSurfaceBinding *b)     /* group->lock held */
@@ -249,7 +250,7 @@ int sb_iosurface_before_lock(struct __IOSurface *s)
     SB_LOG("IOSurface %u: pull rc=%d changed=%d\n", s->id, rc, o.changed);
     if (rc) { SB_LOG("IOSurface %u: pulling GPU data failed\n", s->id); return -1; }
     if (o.changed) { mark_changed(s); w->seen_seq = s->seq; }
-    if (w->dirty) { w->dirty = 0; __atomic_sub_fetch(&g_ndirty, 1, __ATOMIC_RELAXED); }
+    if (w->dirty) { w->dirty = 0; __atomic_sub_fetch(&g_ndirty, 1, __ATOMIC_RELAXED); __atomic_add_fetch(&g_dirty_gen, 1, __ATOMIC_RELAXED); }
     return 0;
 }
 void sb_iosurface_after_unlock(struct __IOSurface *s, int wrote)
@@ -334,6 +335,7 @@ static struct SBSurfaceBinding *current_binding(GLuint tex)
 {
     CGLContextObj cur = CGLGetCurrentContext(); if (!cur || !tex) return NULL;
     struct sb_group *g = SB_CTX(cur)->group;
+    if (!__atomic_load_n(&g->bindings, __ATOMIC_RELAXED)) return NULL;
     pthread_mutex_lock(&g->lock); struct SBSurfaceBinding *b = find_binding(g, tex); pthread_mutex_unlock(&g->lock);
     return b;
 }
@@ -355,7 +357,7 @@ static void mark_writer(struct SBSurfaceBinding *b)
 {
     if (!b || b->ycbcr || coherence_off()) return;           /* a converted YCbCr texture is read-only */
     struct __IOSurface *s = b->surface;
-    if (!b->dirty) { b->dirty = 1; __atomic_add_fetch(&g_ndirty, 1, __ATOMIC_RELAXED); }
+    if (!b->dirty) { b->dirty = 1; __atomic_add_fetch(&g_ndirty, 1, __ATOMIC_RELAXED); __atomic_add_fetch(&g_dirty_gen, 1, __ATOMIC_RELAXED); }
     if (s->gpu_writer == b) return;                           /* already the writer: nothing changes */
     if (b->seen_seq < s->seq) refresh_if_stale(b);
     SB_LOG("IOSurface %u: texture %u is now the GPU writer\n", s->id, b->texture);
@@ -446,28 +448,52 @@ static void attach_hook(GLenum textarget, GLuint texture)
     if (getenv("SNOWBRIDGE_ATTACH_WRITER") && texture && textarget == GL_TEXTURE_RECTANGLE) mark_writer(current_binding(texture));
 }
 /* Called (before) every draw/clear/copy: the IOSurface textures attached to the bound draw FBO become the writers. */
-static __thread struct { CGLContextObj ctx; GLint fbo; unsigned gen; GLuint tex[8]; int n; } tls_dc;
 static void check_sampled_readers(void);
-void sb_iosurface_note_draw(void)
+/* Draw-target resolution with a per-context cache: the bound draw FBO comes from the bind hooks (no GL query per draw); the attached
+ * textures are re-queried only when the FBO, an attachment, or the writer/dirty state changed. */
+static int resolve_targets(struct sb_ctx *c)
 {
-    if (!__atomic_load_n(&g_nbind, __ATOMIC_RELAXED)) return;
-    CGLContextObj cur = CGLGetCurrentContext(); if (!cur || coherence_off()) return;
-    struct sb_group *g = SB_CTX(cur)->group;
-    if (!__atomic_load_n(&g->bindings, __ATOMIC_RELAXED)) return;      /* no IOSurface textures in this group */
-    GLint fbo = 0; glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fbo);
-    unsigned gen = __atomic_load_n(&g_attach_gen, __ATOMIC_RELAXED);
-    if (tls_dc.ctx != cur || tls_dc.fbo != fbo || tls_dc.gen != gen) {
-        tls_dc.ctx = cur; tls_dc.fbo = fbo; tls_dc.gen = gen; tls_dc.n = 0;
+    GLint fbo = c->draw_fbo; unsigned gen = __atomic_load_n(&g_attach_gen, __ATOMIC_RELAXED);
+    unsigned dg = __atomic_load_n(&g_dirty_gen, __ATOMIC_RELAXED);
+    if (c->dc.valid && c->dc.fbo == fbo && c->dc.gen == gen && c->dc.epoch == dg) return 0;       /* nothing new to mark */
+    if (!c->dc.valid || c->dc.fbo != fbo || c->dc.gen != gen) {
+        c->dc.valid = 1; c->dc.fbo = fbo; c->dc.gen = gen; c->dc.n = 0;
         if (fbo) for (int a = 0; a < 8; ++a) {
             GLint type = 0, name = 0;
             glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + a, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &type);
             if (type != GL_TEXTURE) continue;
             glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + a, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &name);
-            if (name) tls_dc.tex[tls_dc.n++] = (GLuint)name;
+            if (name) c->dc.tex[c->dc.n++] = (GLuint)name;
         }
         glGetError();
     }
-    for (int i = 0; i < tls_dc.n; ++i) { struct SBSurfaceBinding *b = current_binding(tls_dc.tex[i]); if (b) mark_writer(b); }
+    return 1;
+}
+static void bind_hook_record(GLenum target, GLuint fbo)
+{
+    if (target != 0x8D40 && target != 0x8CA9) return;                       /* GL_FRAMEBUFFER / GL_DRAW_FRAMEBUFFER */
+    CGLContextObj cur = CGLGetCurrentContext(); if (cur) SB_CTX(cur)->draw_fbo = (int)fbo;
+}
+void sb_hook_glBindFramebufferEXT(GLenum target, GLuint fbo)
+{
+    typedef void (*fn)(GLenum, GLuint); static fn f; if (!f) { f = (fn)eglGetProcAddress("glBindFramebufferEXT"); if (!f) f = (fn)eglGetProcAddress("glBindFramebuffer"); }
+    if (f) f(target, fbo); bind_hook_record(target, fbo);
+}
+void sb_hook_glBindFramebuffer(GLenum target, GLuint fbo)
+{
+    typedef void (*fn)(GLenum, GLuint); static fn f; if (!f) { f = (fn)eglGetProcAddress("glBindFramebuffer"); if (!f) f = (fn)eglGetProcAddress("glBindFramebufferEXT"); }
+    if (f) f(target, fbo); bind_hook_record(target, fbo);
+}
+void sb_iosurface_note_draw(void)
+{
+    if (!__atomic_load_n(&g_nbind, __ATOMIC_RELAXED)) return;
+    CGLContextObj cur = CGLGetCurrentContext(); if (!cur || coherence_off()) return;
+    struct sb_ctx *c = SB_CTX(cur); struct sb_group *g = c->group;
+    if (!__atomic_load_n(&g->bindings, __ATOMIC_RELAXED)) return;      /* no IOSurface textures in this group */
+    if (resolve_targets(c)) {
+        for (int i = 0; i < c->dc.n; ++i) { struct SBSurfaceBinding *b = current_binding(c->dc.tex[i]); if (b) mark_writer(b); }
+        c->dc.epoch = __atomic_load_n(&g_dirty_gen, __ATOMIC_RELAXED);
+    }
     check_sampled_readers();
 }
 /* Same marking after the fact (generic dispatcher safety net): the draw already happened, so never refresh b from memory here. */
@@ -475,36 +501,29 @@ void sb_iosurface_note_draw_after(void)
 {
     if (!__atomic_load_n(&g_nbind, __ATOMIC_RELAXED)) return;
     CGLContextObj cur = CGLGetCurrentContext(); if (!cur || coherence_off() || SB_CTX(cur)->in_begin) return;
-    struct sb_group *g = SB_CTX(cur)->group;
+    struct sb_ctx *c = SB_CTX(cur); struct sb_group *g = c->group;
     if (!__atomic_load_n(&g->bindings, __ATOMIC_RELAXED)) return;
-    GLint fbo = 0; glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fbo);
-    unsigned gen = __atomic_load_n(&g_attach_gen, __ATOMIC_RELAXED);
-    if (tls_dc.ctx != cur || tls_dc.fbo != fbo || tls_dc.gen != gen) {
-        tls_dc.ctx = cur; tls_dc.fbo = fbo; tls_dc.gen = gen; tls_dc.n = 0;
-        if (fbo) for (int a = 0; a < 8; ++a) {
-            GLint type = 0, name = 0;
-            glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + a, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &type);
-            if (type != GL_TEXTURE) continue;
-            glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + a, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &name);
-            if (name) tls_dc.tex[tls_dc.n++] = (GLuint)name;
-        }
-        glGetError();
-    }
-    for (int i = 0; i < tls_dc.n; ++i) {
-        struct SBSurfaceBinding *b = current_binding(tls_dc.tex[i]);
+    if (!resolve_targets(c)) return;
+    for (int i = 0; i < c->dc.n; ++i) {
+        struct SBSurfaceBinding *b = current_binding(c->dc.tex[i]);
         if (!b || b->ycbcr) continue;
-        struct __IOSurface *s = b->surface; if (!b->dirty) { b->dirty = 1; __atomic_add_fetch(&g_ndirty, 1, __ATOMIC_RELAXED); }
+        struct __IOSurface *s = b->surface; if (!b->dirty) { b->dirty = 1; __atomic_add_fetch(&g_ndirty, 1, __ATOMIC_RELAXED); __atomic_add_fetch(&g_dirty_gen, 1, __ATOMIC_RELAXED); }
         if (s->gpu_writer == b) continue;
         if (s->gpu_writer) sb_iosurface_before_lock(s);     /* previous writer's data -> memory before this one takes over */
         pthread_mutex_lock(&s->mutex); s->gpu_writer = b; pthread_mutex_unlock(&s->mutex);
         SB_LOG("IOSurface %u: texture %u is now the GPU writer (dispatcher safety net)\n", s->id, b->texture);
     }
+    c->dc.epoch = __atomic_load_n(&g_dirty_gen, __ATOMIC_RELAXED);
 }
 /* A reader that never re-binds: before a draw, sampled rect textures (units 0-3) whose surface has a dirty writer other than the
- * sampled texture are brought up to date (pull the writer, refresh the reader). Only runs while some binding is dirty. */
+ * sampled texture are brought up to date (pull the writer, refresh the reader).  Runs only when some binding became dirty or was
+ * pulled since this thread last looked (generation counter), not on every draw. */
 static void check_sampled_readers(void)
 {
-    if (!__atomic_load_n(&g_ndirty, __ATOMIC_RELAXED)) return;
+    static __thread unsigned seen_gen;
+    unsigned dg = __atomic_load_n(&g_dirty_gen, __ATOMIC_RELAXED);
+    if (!__atomic_load_n(&g_ndirty, __ATOMIC_RELAXED) || dg == seen_gen) return;
+    seen_gen = dg;
     GLint unit = 0; glGetIntegerv(GL_ACTIVE_TEXTURE, &unit);
     for (int u = 0; u < 4; ++u) {
         glActiveTexture(GL_TEXTURE0 + u);

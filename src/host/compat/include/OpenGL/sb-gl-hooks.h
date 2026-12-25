@@ -61,6 +61,8 @@ void sb_hook_glCompressedTexImage3D(GLenum target, GLint level, GLenum internalf
 void sb_hook_glBufferData(GLenum target, GLsizeiptr size, const void *data, GLenum usage); /* SB_EMULATE glBufferData sb_hook_glBufferData : GL_VERSION_1_5 */
 void sb_hook_glRenderbufferStorageEXT(GLenum target, GLenum internalformat, GLsizei width, GLsizei height); /* SB_EMULATE glRenderbufferStorageEXT sb_hook_glRenderbufferStorageEXT : GL_EXT_framebuffer_object, GL_VERSION_3_0 */
 void sb_hook_glRenderbufferStorageMultisampleEXT(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height); /* SB_EMULATE glRenderbufferStorageMultisampleEXT sb_hook_glRenderbufferStorageMultisampleEXT : GL_EXT_framebuffer_multisample, GL_VERSION_3_0 */
+void sb_hook_glBindFramebufferEXT(GLenum target, GLuint framebuffer); /* SB_EMULATE glBindFramebufferEXT sb_hook_glBindFramebufferEXT : GL_EXT_framebuffer_object, GL_VERSION_3_0 */
+void sb_hook_glBindFramebuffer(GLenum target, GLuint framebuffer); /* SB_EMULATE glBindFramebuffer sb_hook_glBindFramebuffer : GL_VERSION_3_0 */
 #ifdef __cplusplus
 }
 #endif
