@@ -81,6 +81,9 @@ def build(sample, *, os_name, boot_args, arch64=True, r600=False, rom_path=None,
 
     # --- Kernel: Penryn guests have no XCPM, no kexts needed (isa-applesmc)
     c["Kernel"]["Add"] = []
+    # AppleIntelCPUPowerManagement's idle loop never halts the vCPUs under KVM: an idle SL guest burned 2 full host
+    # cores, Lion 1. OpenCore's stub makes xnu use plain HLT (SL measured 200% -> 3%).
+    c["Kernel"]["Emulate"]["DummyPowerManagement"] = True
     c["Kernel"]["Quirks"].update({
         "DisableIoMapper": True,
         "PanicNoKextDump": True,
