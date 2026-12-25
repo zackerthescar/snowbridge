@@ -135,3 +135,40 @@ on an unpatched build. The proper fix is a real second, non-accelerated virtual 
 an actual switch to that screen is untested. Not fixed by this: the three QC savers stay black on SL.
 Lion only: cifilters.py ends with glGetError 0x502, with and without the recovery screen (not traced).
 Tracing scripts: tests/guest-gl/ci_trace.d, ci_ctx.d, ci_qc.d (`CIWAIT=20 python cifilters.py ...` prints the PID).
+
+## Acceptance on frozen builds (executor 1829443 = committed Core Image fix; HEAD = bcdac3e)
+| check | SL | Lion |
+|---|---|---|
+| cifilters 41 (1829443) | 41/41, mean 0.053 | 41/41, mean 0.054 (ends with glGetError 0x502, untraced) |
+| ci5 off-screen GPU vs software / on screen (1829443) | 0.26 / 17.0 (KiloScale 0.26 / 18.6), 9.3 fps | 0.26 / 17.0, 8.9 fps |
+| glprobe, latency 10x (1829443) | PASS, 0.21 s (also at 2560x1440) | PASS, 0.21 s |
+| cltest -g, 32/64 | 35/35 (1829443); -b 45/45 (HEAD) | 35/35 (1829443) |
+| QC savers Arabesque/Shell/Spectrum | black on 1829443; **draw on HEAD** (share-group CL context) | draw |
+| menu bar, 10 SL boots at 90/150/240 s (1829443) | 30/30 correct, never blue or missing | - |
+
+Cause of the black SL savers: Quartz Composer creates an OpenCL context with the GL share group; NVIDIA cannot share
+with EGL, the request was refused, and QC abandons rendering. It only queries the context, so an unshared one is enough.
+
+## Frame rates: engine timedemos, 3 boots per cell, arm order alternating (tests/guest-gl/fpsab.py, medians)
+Same camera and frame count in every run (OpenArena demo088-test1, 3398 frames; Xonotic the-big-keybench, 10510).
+| test | 311d0e8 | bcdac3e | bcdac3e, NO_ZERO_TEXTURES=1 |
+|---|---|---|---|
+| SL OpenArena 1024x640 | 36.1 | 35.9 | 35.9 |
+| SL Xonotic 1024x640 | 309.6 | 305.2 | 304.4 |
+| SL OpenArena 2560x1440 full screen | 27.0 | 26.9 | 26.9 |
+| Lion OpenArena 1024x640 | 23.7 | 23.2 | 23.3 |
+| Lion Xonotic 1024x640 | 181.9 | **159.4 (-12%)** | 156.2 |
+* Lion Xonotic is slower than 311d0e8 and zero-initialisation is not the cause. Not bisected.
+* OpenArena's heavy demo (27-45 ms per frame) is far slower than the live small-room figures earlier in this file;
+  `timedemo` is cheat-protected and must be given after `+demo`.
+* A first Lion run was discarded: Lion's Resume relaunched Xonotic at login (ignoring the new arguments and running during
+  OpenArena). The overlay now has Resume off and the script kills stray games.
+* The 2560x1440 live figures earlier are not comparable with KiloScale's 75/57 fps: its camera and mode are unknown.
+
+## Open
+* **Stale pixels across processes (HEAD bcdac3e, SL):** after a game is killed, a new GL window that only calls
+  flushBuffer shows earlier processes' frames, up to a complete readable full-screen frame
+  (tests/guest-gl/nodraw.py; guest/work/apps/leak-nodraw-*.png). Zero-initialised textures/buffers do not cover it.
+* OpenArena SIGTERM self-deadlock: a handler calling GL during glReadPixels hangs on our library, while Apple's software
+  GL survives it (tests/guest-gl/sigreent.c). The client's connection lock is not recursive.
+* SL 10.6.3 panicked once at boot (spinlock timeout); `device` traced it to the slto_us boot-arg (fixed in 9b58698).
