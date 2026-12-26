@@ -5,7 +5,7 @@
 #   tests/guest-gl/vm.sh ssh ...  |  tests/guest-gl/vm.sh scp src... kiloscale@127.0.0.1:dest
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-W=$ROOT/guest/work/apps; SNAP=$W/snap; OSN=${OS:-sl}
+W=${APPS_DIR:-$ROOT/guest/work/apps}; SNAP=${SNAP:-$W/snap}; OSN=${OS:-sl}   # APPS_DIR / SNAP: private copies for concurrent users
 mkdir -p "$SNAP"
 PORT=${SSH_PORT:-$([ "$OSN" = sl ] && echo 2293 || echo 2294)}
 case ${1:-run} in
@@ -33,10 +33,12 @@ run)
     [ -f "$VARS" ] || { cp "$ROOT/guest/work/cl/OVMF_VARS-$OSN.fd" "$VARS"; chmod u+w "$VARS"; }
     # ESP is rebuilt each boot (same recipe as guest/mac/run.sh, incl. the firmware resolution)
     RES=${RES:-1280x800}; PANEL_W=${RES%x*}; PANEL_H=${RES#*x}
-    python3 "$ROOT/guest/mac/build-esp.py" --os "$OSN" --vim --resolution "${PANEL_W}x${PANEL_H}@32" --output "$ESP" --timeout 3 ${GPU_PRESENT:+--gpu-presentation} >"$W/esp-$OSN.log" 2>&1
+    python3 "$ROOT/guest/mac/build-esp.py" --os "$OSN" $([ "${VIM:-1}" = 1 ] && echo --vim) --resolution "${PANEL_W}x${PANEL_H}@32" --output "$ESP" --timeout 3 ${GPU_PRESENT:+--gpu-presentation} >"$W/esp-$OSN.log" 2>&1
     [ "$OSN" = sl ] && export VIM_PASSTHROUGH_OPENGL_MAX_VRAM_MB=${VIM_PASSTHROUGH_OPENGL_MAX_VRAM_MB:-2047}
     svga="vmware-svga,addr=0x4,passthrough-opengl-bridge=on,vgamem_mb=512,passthrough-opengl-panel-width=$PANEL_W,passthrough-opengl-panel-height=$PANEL_H,gl-library=$SNAP/libsnowbridge-host.so"
     [ "${EVENT_SCANOUT:-0}" = 1 ] && svga+=",event-scanout=on"
+    svga+="${SVGA_EXTRA:+,$SVGA_EXTRA}"   # e.g. SVGA_EXTRA=gl-present=on
+    video=("$svga"); [ "${VIM:-1}" = 1 ] || video=("VGA,addr=0x1")   # VIM=0: stock VGA, no VIM kexts (control)
     rm -f "$W/$OSN.qmp" "$W/$OSN.vnc"
     exec systemd-run --user --scope --quiet -p MemoryMax=8G -p MemorySwapMax=0 --unit="apps-vm-$OSN-$$" "$SNAP/qemu" \
       -L "$ROOT/.build/qemu-build/pc-bios" -L "$ROOT/.build/qemu-src/pc-bios" \
@@ -50,6 +52,6 @@ run)
       -device usb-ehci,id=ehci,addr=0x2 -device usb-kbd,bus=ehci.0 -device usb-tablet,bus=ehci.0 \
       -netdev user,id=n0,hostfwd=tcp:127.0.0.1:$PORT-:22 -device e1000-82545em,netdev=n0,addr=0x3 \
       -qmp unix:"$W/$OSN.qmp",server,nowait -monitor none -serial file:"$W/$OSN.serial.log" \
-      -vga none -device "$svga" -vnc unix:"$W/$OSN.vnc" -display "${DISPLAY_OPT:-none}" ;;
+      -vga none -device "${video[0]}" -vnc unix:"$W/$OSN.vnc" -display "${DISPLAY_OPT:-none}" ;;
 *) sed -n '2,8p' "$0"; exit 2 ;;
 esac

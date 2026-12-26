@@ -8,10 +8,12 @@ SNOWBRIDGE_PRESENT_PROBE=guest/work/apps/present-<os>.log (vm.sh passes the envi
 Frames of framemark.m carry their number as a bar code; the guest sends that number over UDP just before each swap, so
 latency is "swap submitted -> first published rectangle showing it", both timed by the host's CLOCK_MONOTONIC.
 Games and window drags carry no code: there, displayed frames are changes of the probe's whole-screen hash.
+`present.py --targets sl|lion` boots its own VMs and prints PASS/FAIL against DESIGN.md (see targets()).
 Not included: the host UI's own refresh of the console surface (QEMU's gtk/vnc timers come after this point)."""
 import json, os, socket, subprocess, sys, threading, time
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-W = os.path.join(ROOT, "guest", "work", "apps")
+BIN = os.path.join(ROOT, "guest", "work", "apps", "bin")
+W = os.environ.get("APPS_DIR") or os.path.join(ROOT, "guest", "work", "apps")
 PORT = 45123
 CELL = 8
 
@@ -192,16 +194,159 @@ def selftest():
     assert 48 <= c["displayed_changes_per_s"] <= 50 and c["updates_per_s"] > 900, c
     print("selftest ok:", r, c)
 
+# DESIGN.md "Acceptance targets for the presentation redesign"
+TARGETS = [("framemark full 2560x1440 displayed fps", ">=", 58.0, "target 60; 58 allows for sampling"),
+           ("swap-to-scanout p50 2560x1440 ms", "<=", 17.0, ""),
+           ("vsync=1 rendered fps 2560x1440", "<=", 66.0, "guest swaps paced to VBL"),
+           ("Finder drag 1280x800 changes/s", ">=", 45.0, "target 60, >=45 acceptable"),
+           ("Finder drag 2560x1440 changes/s", ">=", 45.0, "target 60, >=45 acceptable"),
+           ("CPU-copied MB per displayed frame 2560x1440", "<=", 0.1, "iosurface pulls+refreshes only; a full window is 14.7")]
+
+def qemus():
+    n = 0
+    for p in os.listdir("/proc"):
+        if p.isdigit():
+            try:
+                exe = os.path.basename(os.readlink("/proc/%s/exe" % p))
+            except OSError:
+                continue
+            n += exe in ("qemu", "qemu.real") or exe.startswith("qemu-system")
+    return n
+
+def copy_counters(path, offset):
+    """(copies, MB) from the last 'iosurface:' statistics line written after offset (cumulative), or None"""
+    import re
+    with open(path, errors="replace") as f:
+        f.seek(offset)
+        found = re.findall(r"iosurface: pulls=(\d+) \([0-9.]+ ms, ([0-9.]+) MB\) refreshes=(\d+) \([0-9.]+ ms, ([0-9.]+) MB\)", f.read())
+    return (int(found[-1][0]) + int(found[-1][2]), float(found[-1][1]) + float(found[-1][3])) if found else None
+
+class Boot:
+    """a throwaway VM of guest/work/apps/<os>.qcow2 with the probe on, shown by QEMU's gtk UI on a private weston"""
+    def __init__(self, m, res, extra):
+        self.m = m
+        disk = os.path.join(W, "throwaway-%s.qcow2" % m.osn)
+        if os.path.exists(disk):
+            os.remove(disk)
+        subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-b", os.path.join(ROOT, "guest/work/apps/%s.qcow2" % m.osn),
+                        "-F", "qcow2", disk], check=True)
+        for f in (m.log, m.log + ".conf"):
+            if os.path.exists(f):
+                os.remove(f)
+        self.disk, self.qlog = disk, os.path.join(W, "present-%s-qemu.log" % m.osn)
+        env = dict(m.env, DISK=disk, RES=res, SNOWBRIDGE_PRESENT_PROBE=m.log, DISPLAY_OPT="gtk,zoom-to-fit=off",
+                   WAYLAND_DISPLAY="sb-meter-wl", GDK_BACKEND="wayland", **extra)
+        self.vm = subprocess.Popen([os.path.join(ROOT, "tests/guest-gl/vm.sh"), "run"], env=env, stdout=open(self.qlog, "w"), stderr=subprocess.STDOUT)
+        try:
+            t0 = time.time()
+            while True:
+                if time.time() - t0 > 300 or self.vm.poll() is not None:
+                    raise RuntimeError("guest did not come up, see " + self.qlog)
+                time.sleep(8)
+                try:
+                    if m.ssh("ps ax | grep -c '[F]inder.app'", 15).strip() not in ("", "0"):
+                        break
+                except subprocess.TimeoutExpired:
+                    pass
+            time.sleep(30)
+            m.ssh("osascript -e 'tell application \"Finder\" to activate'")
+            r = subprocess.run([os.path.join(ROOT, "tests/guest-gl/vm.sh"), "scp", os.path.join(BIN, "framemark"),
+                                "kiloscale@127.0.0.1:/tmp/framemark"], env=m.env, capture_output=True)
+            if r.returncode:
+                raise RuntimeError("scp failed: " + r.stderr.decode(errors="replace")[-200:])
+        except BaseException:
+            self.stop()
+            raise
+
+    def stop(self):
+        sys.path.insert(0, os.path.join(ROOT, "guest", "common"))
+        from qmp import QMP
+        try:
+            QMP(os.path.join(W, self.m.osn + ".qmp")).cmd("quit")
+        except Exception:
+            self.vm.terminate()
+        self.vm.wait(timeout=60)
+        os.remove(self.disk)
+
+def targets(osn, runs=3):
+    """three runs per row, median against TARGETS; boots its own VMs and wants the host to itself.  Settings of the
+    configuration under test (GPU_PRESENT, SVGA_EXTRA, SNOWBRIDGE_*) come from the environment."""
+    for k in ("APPS_DIR", "SNAP", "SSH_PORT"):
+        if not os.environ.get(k):
+            sys.exit("set APPS_DIR, SNAP and SSH_PORT to your private VM directory (tests/guest-gl/vm.sh)")
+    while qemus():
+        print("waiting: %d other QEMU(s) running, measurements need the host alone" % qemus(), flush=True)
+        time.sleep(60)
+    weston = None
+    if not os.path.exists(os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "sb-meter-wl")):
+        weston = subprocess.Popen(["nix", "shell", "nixpkgs#weston", "-c", "weston", "--backend=headless", "--socket=sb-meter-wl",
+                                   "--width=2720", "--height=1700", "--idle-time=0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(8)
+    m = Meter(osn)
+    got = {t[0]: [] for t in TARGETS}
+    print("START host measurement (%s)" % time.strftime("%H:%M:%S"), flush=True)
+    try:
+        for res in ("2560x1440", "1280x800"):
+            b = Boot(m, res, {})
+            try:
+                w, h = map(int, res.split("x"))
+                for _ in range(runs):
+                    if res == "2560x1440":
+                        r = m.framemark("full", w, h, 0)
+                        got[TARGETS[0][0]].append(r.get("displayed_fps"))
+                        got[TARGETS[1][0]].append(r.get("latency_ms_p50"))
+                        got[TARGETS[2][0]].append(m.framemark("full", w, h, 1).get("rendered_fps"))
+                        got[TARGETS[4][0]].append(drag(m, w, h)["displayed_changes_per_s"])
+                    else:
+                        got[TARGETS[3][0]].append(drag(m, w, h)["displayed_changes_per_s"])
+                    print(res, {k: v[-1] for k, v in got.items() if v}, flush=True)
+            finally:
+                b.stop()
+        b = Boot(m, "2560x1440", {"SNOWBRIDGE_GL_TRACE": "1"})     # separate boot: tracing costs time
+        try:
+            for _ in range(runs):
+                time.sleep(4)
+                at = os.path.getsize(b.qlog)
+                time.sleep(4)
+                before = copy_counters(b.qlog, at)
+                r = m.framemark("full", 2560, 1440, 0, seconds=12)
+                time.sleep(4)
+                after = copy_counters(b.qlog, at)
+                frames = r.get("displayed_fps", 0) * 12
+                v = round((after[1] - before[1]) / frames, 2) if before and after and frames else None
+                got[TARGETS[5][0]].append(v)
+                print("copies", before, after, "displayed frames ~%d" % frames, flush=True)
+        finally:
+            b.stop()
+    finally:
+        print("END host measurement (%s)" % time.strftime("%H:%M:%S"), flush=True)
+        if weston:
+            weston.terminate()
+    failed = 0
+    for name, op, limit, note in TARGETS:
+        v = [x for x in got[name] if x is not None]
+        med = sorted(v)[len(v) // 2] if len(v) == runs else None
+        ok = med is not None and (med >= limit if op == ">=" else med <= limit)
+        failed += not ok
+        print("%-4s %-46s median %s  runs %s  want %s %s  %s" % ("PASS" if ok else "FAIL", name, med, got[name], op, limit, note))
+    with open(os.path.join(W, "targets-%s.json" % osn), "w") as f:
+        json.dump(got, f, indent=1)
+    print("TARGETS %s: %d of %d pass" % (osn, len(TARGETS) - failed, len(TARGETS)))
+    sys.exit(1 if failed else 0)
+
 def main():
+    # present.py --targets sl|lion
     # CASES=framemark,drag,games (default all)
     if sys.argv[1] == "selftest":
         return selftest()
+    if sys.argv[1] == "--targets":
+        return targets(sys.argv[2])
     osn = sys.argv[1]
     out = sys.argv[2] if len(sys.argv) > 2 else os.path.join(W, "present-%s.json" % osn)
     m = Meter(osn)
     if not os.path.exists(m.log):
         sys.exit("no probe log %s: boot the VM with SNOWBRIDGE_PRESENT_PROBE set, on a QEMU that has the probe" % m.log)
-    subprocess.run([os.path.join(ROOT, "tests/guest-gl/vm.sh"), "scp", os.path.join(W, "bin", "framemark"),
+    subprocess.run([os.path.join(ROOT, "tests/guest-gl/vm.sh"), "scp", os.path.join(BIN, "framemark"),
                     "kiloscale@127.0.0.1:/tmp/framemark"], check=True, env=m.env)
     res = {}
     res_name = os.environ.get("RES", "1280x800")

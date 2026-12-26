@@ -276,3 +276,19 @@ Displayed distinct pictures per second; for games the engine's timedemo average 
   numbers come from a 64x36-pixel hash of the screen and can miss small changes; the publication rate does not.
 * Full-screen Xonotic at 1280x800 on SL publishes faster than 60/s (presumably through the executor's dirty callback rather than the refresh timer; not traced).
 * GPU_PRESENT=1 makes no measurable difference on SL and does not work on Lion (as oc_config.py already notes).
+
+## Lion: menu bar missing after boot (cause found, no fix applied)
+`com.apple.dock.extra` (the Dock's XPC helper; no menus, no windows) is the **active application** after login. Finder
+still owns the menu bar but is not active, and the WindowServer keeps the `Menubar` window and SystemUIServer's items
+ordered off screen. Nothing changes this by itself (10 min watch). Guest `screencapture` shows no bar either, so it is
+window state in the guest, not drawing or publication. `tell application "Finder" to activate` (or opening any app)
+brings it back at once. Evidence: guest/work/apps/menubar/; advance.py boot shots: Lion 5/5 without bar, SL 0/5.
+**Discriminating test** (tests/guest-gl/menubar.py, 9 boots, arms alternating, throwaway overlays, bar judged at 60/80/100 s):
+| arm | boots without menu bar |
+|---|---|
+| our device, nothing talks to the guest | 2 of 3 |
+| our device, ssh polled from power-on | 1 of 3 |
+| stock VGA, no VIM kexts, ssh polled | 1 of 3 |
+So it is neither caused by ssh polling nor by our device: **closed, no workaround**. Caveats: small numbers; the stock arm
+still boots our app-test disk (our GL/CL libraries installed, a Finder window restored at login), so it is not a pristine
+Lion. Not run: GPU_PRESENT=1, a pristine disk. Test scripts that need the bar should activate Finder first.

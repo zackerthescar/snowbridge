@@ -1,58 +1,71 @@
 #!/usr/bin/env python3
-"""menubar.py BOOTS : boot the SL app VM repeatedly, screendump at 90/150/240 s after start and classify the menu bar.
-Run inside nix develop, after `vm.sh snap`. Writes guest/work/apps/menubar/{bNN_TTT.png,result.csv}.
-Classes: correct (light grey bar), blue (bar area strongly blue), missing (bar area looks like the wallpaper),
-nodesktop (no Dock/desktop yet, e.g. still booting)."""
-import os, subprocess, sys, time
+"""menubar.py [boots-per-arm] : does Lion's menu bar appear after login?  Arms, alternating:
+  nossh  VIM device, nothing talks to the guest        ssh  same + ssh polled every 8 s from power-on (advance.py's way)
+  vim0   stock VGA without VIM's kexts, ssh polled
+Run inside `nix develop`, with APPS_DIR / SNAP / SSH_PORT naming your private directory (vm.sh).  Each boot is a throwaway
+overlay of guest/work/apps/lion.qcow2; the screen is sampled 60, 80 and 100 s after power-on by QMP screendump.  Waits
+while two QEMUs are already running on the host.  Stops only the VM it started."""
+import os, shutil, subprocess, sys, time
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-W = os.path.join(ROOT, "guest", "work", "apps")
-OUT = os.path.join(W, "menubar")
+W = os.environ["APPS_DIR"]
+VM = os.path.join(ROOT, "tests", "guest-gl", "vm.sh")
 sys.path.insert(0, os.path.join(ROOT, "guest", "common"))
 from qmp import QMP
-VM = os.path.join(ROOT, "tests/guest-gl/vm.sh")
+OUT = os.path.join(W, "menubar")
+DISK = os.path.join(W, "throwaway-lion.qcow2")
 
-def classify(ppm):
-    d = open(ppm, "rb").read()
-    head = d.split(b"\n", 3)
-    w, h = map(int, head[1].split()); px = head[3]
-    def mean(y, x0, x1):
-        s = [0, 0, 0]; n = 0
-        for x in range(x0, x1, 3):
-            i = (y * w + x) * 3
-            for c in range(3): s[c] += px[i + c]
-            n += 1
-        return [v / n for v in s]
-    # an empty stretch of the bar (middle) at two rows
-    bar = [mean(y, w * 2 // 5, w * 3 // 5) for y in (5, 15)]
-    r, g, b = [(bar[0][c] + bar[1][c]) / 2 for c in range(3)]
-    lit = sum(px[::997]) / len(px[::997])
-    if lit < 30: return "nodesktop", (r, g, b)
-    if min(r, g, b) > 150 and max(r, g, b) - min(r, g, b) < 40: return "correct", (r, g, b)
-    if b > r + 50 and b > 150: return "blue", (r, g, b)
-    return "missing", (r, g, b)
+def qemus():
+    n = 0
+    for p in os.listdir("/proc"):
+        if p.isdigit():
+            try:
+                exe = os.path.basename(os.readlink("/proc/%s/exe" % p))
+            except OSError:
+                continue
+            n += exe.startswith("qemu") and "system" in exe or exe in ("qemu", "qemu.real")
+    return n
 
-def main():
-    boots = int(sys.argv[1]); os.makedirs(OUT, exist_ok=True)
-    out = open(os.path.join(OUT, "result.csv"), "a")
-    for n in range(1, boots + 1):
-        t0 = time.time()
-        vm = subprocess.Popen([VM, "run"], stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
-        row = []
-        for at in (90, 150, 240):
-            time.sleep(max(0, at - (time.time() - t0)))
-            q = QMP(os.path.join(W, "sl.qmp"))
-            ppm = os.path.join(OUT, "cur.ppm")
-            q.cmd("screendump", filename=ppm, format="ppm")
-            png = os.path.join(OUT, "b%02d_%d.png" % (n, at))
-            q.cmd("screendump", filename=png, format="png")
-            q.f.close(); q.s.close()
-            row.append("%s(%d/%d/%d)" % ((classify(ppm)[0],) + tuple(int(v) for v in classify(ppm)[1])))
-        print("boot", n, row, flush=True)
-        out.write("%d,%s\n" % (n, ",".join(row))); out.flush()
-        subprocess.run([VM, "ssh", "sudo shutdown -h now"], capture_output=True, timeout=90)
+def boot(arm, k):
+    while qemus() >= 2:
+        time.sleep(20)
+    if os.path.exists(DISK):
+        os.remove(DISK)
+    subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-b", os.path.join(ROOT, "guest/work/apps/lion.qcow2"), "-F", "qcow2", DISK], check=True)
+    env = dict(os.environ, OS="lion", DISK=DISK, VIM="0" if arm == "vim0" else "1")
+    vm = subprocess.Popen([VM, "run"], env=env, stdout=open(os.path.join(OUT, "%s%d.log" % (arm, k)), "w"), stderr=subprocess.STDOUT)
+    t0, res, ssh_ok = time.time(), [], 0
+    try:
+        for when in (60, 80, 100):
+            while time.time() - t0 < when:
+                if arm != "nossh":
+                    try:
+                        r = subprocess.run([VM, "ssh", "true"], env=env, capture_output=True, timeout=8)
+                        ssh_ok += r.returncode == 0
+                    except subprocess.TimeoutExpired:
+                        pass
+                    time.sleep(min(8, max(0, t0 + when - time.time())))
+                else:
+                    time.sleep(t0 + when - time.time() if t0 + when > time.time() else 0)
+            path = os.path.join(OUT, "%s%d-%d.ppm" % (arm, k, when))
+            q = QMP(os.path.join(W, "lion.qmp")); q.cmd("screendump", filename=path); q.f.close(); q.s.close()
+            d = open(path, "rb").read().split(b"\n", 3)
+            w, h = map(int, d[1].split())
+            px = d[3]
+            mean = sum(sum(px[y * w * 3:(y + 1) * w * 3]) for y in range(2, 20)) // (18 * w * 3)
+            dock = len({px[(y * w + x) * 3:(y * w + x) * 3 + 3] for y in range(h - 70, h - 10, 3) for x in range(w // 4, 3 * w // 4, 7)})
+            res.append("t=%d %dx%d strip=%d %s colours_at_dock=%d" % (when, w, h, mean, "BAR" if mean > 150 else "no-bar", dock))
+        print(arm, k, "ssh_ok=%d" % ssh_ok, " | ".join(res), flush=True)
+    finally:
         try:
-            vm.wait(timeout=120)
-        except subprocess.TimeoutExpired:
-            print("boot", n, "did not power off; killing", flush=True); vm.kill(); vm.wait()
+            q = QMP(os.path.join(W, "lion.qmp")); q.cmd("quit")
+        except Exception:
+            vm.terminate()
+        vm.wait(timeout=60)
 
-main()
+os.makedirs(OUT, exist_ok=True)
+for k in range(int(sys.argv[1]) if len(sys.argv) > 1 else 3):
+    for arm in ("nossh", "ssh", "vim0"):
+        if "%s%d" % (arm, k) not in os.environ.get("SKIP", "").split(","):     # resume an interrupted series
+            boot(arm, k)
+os.remove(DISK)
+print("DONE", flush=True)

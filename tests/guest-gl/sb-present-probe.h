@@ -8,7 +8,7 @@
  * "<log>.conf" (re-read when it changes) holds "x y_top y_bottom cell": screen position of the frame-number codes
  * drawn by framemark.m; x < 0 or no file = no codes, only the frame hash.
  * One text line per call:  t_ns x y w h code_top code_bottom hash
- *   t_ns  CLOCK_MONOTONIC;  code_* = frame number, -1 if no valid code there;  hash over a 64x36 pixel grid.
+ *   t_ns  CLOCK_MONOTONIC;  code_* = frame number, -1 if no valid code there;  hash over a 256x144 pixel grid.
  */
 #ifndef SB_PRESENT_PROBE_H
 #define SB_PRESENT_PROBE_H
@@ -85,15 +85,15 @@ static inline void sb_present_probe(const void *pixels, int stride, int width, i
             }
         }
     }
-    if (width < 64 || height < 36 || stride < width * 4) {
+    if (width < 256 || height < 144 || stride < width * 4) {
         return;
     }
     const uint8_t *data = pixels;
     uint64_t hash = 1469598103934665603ull;     /* FNV-1a over a grid of the whole surface */
-    for (int gy = 0; gy < 36; gy++) {
-        const uint32_t *row = (const uint32_t *)(data + (size_t)(gy * height / 36 + height / 72) * stride);
-        for (int gx = 0; gx < 64; gx++) {
-            hash = (hash ^ (row[gx * width / 64 + width / 128] & 0xffffff)) * 1099511628211ull;
+    for (int gy = 0; gy < 144; gy++) {
+        const uint32_t *row = (const uint32_t *)(data + (size_t)(gy * height / 144 + height / 288) * stride);
+        for (int gx = 0; gx < 256; gx++) {
+            hash = (hash ^ (row[gx * width / 256 + width / 512] & 0xffffff)) * 1099511628211ull;
         }
     }
     long top = p.x < 0 ? -1 : sb_probe_code(data, stride, width, height, p.x, p.y0, p.cell);
