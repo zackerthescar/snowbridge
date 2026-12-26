@@ -4,13 +4,14 @@ guest/work/apps/snap/qemu) with LIB; each trial opens Chess, waits, screendumps 
 menu-bar clock region changed, and the menu bar present.  Prints one line per trial and a summary; screenshots in guest/work/apps/advance/TAG."""
 import os, shutil, subprocess, sys, time
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-W = os.path.join(ROOT, "guest", "work", "apps")
+W = os.environ.get("APPS_DIR") or os.path.join(ROOT, "guest", "work", "apps")
+SNAP = os.environ.get("SNAP") or os.path.join(W, "snap")
 sys.path.insert(0, os.path.join(ROOT, "guest", "common"))
 from qmp import QMP
 osn, lib, trials, tag = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
 env = dict(os.environ, OS=osn, **dict(a.split("=", 1) for a in sys.argv[5:]))
 out = os.path.join(W, "advance", tag); os.makedirs(out, exist_ok=True)
-shutil.copyfile(lib, os.path.join(W, "snap", "libsnowbridge-host.so"))
+shutil.copyfile(lib, os.path.join(SNAP, "libsnowbridge-host.so"))
 def ssh(cmd, t=30, tries=8):
     for _ in range(tries):
         try:
@@ -58,5 +59,12 @@ try:
         ssh("killall Chess; true"); time.sleep(6)
         if vm.poll() is not None: break
 finally:
-    print(tag, "SUMMARY %d/%d advancing" % (ok, trials), flush=True)
-    subprocess.run(["pkill", "-9", "-f", "guest/work/apps/snap/qemu"]); time.sleep(3)
+    stalls = sum(l.startswith("STALL name") for l in open(os.path.join(out, "qemu.log"), errors="replace"))
+    print(tag, "SUMMARY %d/%d advancing, stall dumps %d" % (ok, trials, stalls), flush=True)
+    # stop only the VM this script started: QMP quit, then our own child process (never pkill by pattern: other users' VMs run here)
+    try:
+        q = QMP(os.path.join(W, osn + ".qmp")); q.cmd("quit"); q.f.close(); q.s.close()
+    except Exception as e:
+        print(tag, "QMP quit failed:", e, flush=True)
+    try: vm.wait(timeout=60)
+    except subprocess.TimeoutExpired: vm.kill(); vm.wait()

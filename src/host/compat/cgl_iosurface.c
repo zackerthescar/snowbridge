@@ -633,7 +633,7 @@ void sb_hook_glBindTexture(GLenum target, GLuint texture)
 }
 void sb_hook_glDeleteTextures(GLsizei n, const GLuint *names)
 {
-    if (n > 0 && names) for (GLsizei i = 0; i < n; ++i) { struct SBSurfaceBinding *b = current_binding(names[i]); if (b) detach_binding(b, 0); sb_texattr_forget(names[i]); }
+    if (n > 0 && names) for (GLsizei i = 0; i < n; ++i) { struct SBSurfaceBinding *b = current_binding(names[i]); if (b) detach_binding(b, 0); sb_texattr_forget(names[i]); sb_apple_texture_deleted(names[i]); }
     glDeleteTextures(n, names);
 }
 void sb_hook_glTexImage2D(GLenum target, GLint level, GLint internal, GLsizei w, GLsizei h, GLint border,

@@ -294,11 +294,16 @@ a held serial back (BGRA, top row first) on the worker.  The guest-VRAM mirror c
 Resolution change: new slot set once the consumer released the old ones (frames meanwhile coalesce).
 Test: tests/host-gl/present.c (12 frames, orientation marker, pixels via SBPresentRead, 0 pulls/refreshes with alias on, 12 pulls with alias off, stopped(), unregister).
 
-### Known open problem with SNOWBRIDGE_GL_ALIAS=1 (why it stays off): the screen stops advancing with Chess open (SL guest)
-3/4 and 4/4 trials with alias on, against 3/3 fine with it off.  WindowServer polls glTestObjectAPPLE(texture) (host: one glFenceSync per group/object/name, made by
-the polling context); one such fence stayed GL_UNSIGNALED for 45 s.  Creator context == polling context.  SNOWBRIDGE_ALIAS_NOSYNC=1 (no EGL waits) still stalls;
-glFlush after each message did not help.  Not yet tried: SNOWBRIDGE_GL_PRIORITY=medium, ROBUST=0, the group-handoff glWaitSync, a blocking client wait on the fence.
-Guest frame rates measured with alias on before this was found are invalid (a stalled compositor gives the game more GPU time).
+### Fixed: screen stopped advancing with Chess open (ALIAS=1) - an unsubmitted TestObject fence
+WindowServer polls glTestObjectAPPLE(texture) (host: one glFenceSync per group/object/name, apple_emul.c).  The fence was created and then only polled with
+zero timeout; a polling context issues nothing else, and on NVIDIA the zero-timeout wait with GL_SYNC_FLUSH_COMMANDS_BIT did not get it submitted: it stayed
+GL_UNSIGNALED for up to 45 s while a blocking wait from the same context returned at once, a second context saw it signaled and there was no reset or GL error.
+The copy path's CPU pulls had been flushing it by accident.  Fix: glFlush after creating the fence, flush bit on later polls.  With ALIAS=1: SL 10/10
+(before: 1/4 and 0/4).  Lesson for any emulated non-blocking fence test: submit the fence when it is created.
+The pending-fence table (apple_emul.c) is per (group, object, name) and growable; entries are dropped on glDeleteTextures / group release, signaled ones nobody
+polled for 2 s are reaped, a stale entry is re-armed once after new work, and FALSE cannot repeat for ever (after 5 s: the entry is detached and glFinish runs
+WITHOUT the table lock, so other processes' polls are not held up).  Test: tests/host-gl/objects.c.  The guest 2x10 trials ran the build before the
+unlocked-glFinish edit (final2.so, sha256 eb9f382d2cedfb3a); that edit only changes the two fallback paths, not the common poll.
 ### Screen-advance acceptance (tests/guest-gl/advance.py OS LIB TRIALS TAG)
 Chess open; menu-bar clock region must change over 64 s, menu bar present.  2026-12-26: 427864f 10/10 SL + 10/10 Lion; 7b7798a 10/10 + 10/10; this tree with alias off
 10/10 + 10/10.  On Lion the menu bar is absent ~50 s after boot in all three builds and appears once Chess is up.

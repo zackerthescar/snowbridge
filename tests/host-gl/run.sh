@@ -10,7 +10,7 @@ OUT=.build/host/tests; mkdir -p $OUT
 W=.build/host/wire
 V=third_party/vim
 SANFLAG=""; case "$LIB" in *asan*) SANFLAG="-fsanitize=address,undefined";; esac
-TESTS=${TESTS:-basic render strings threads coherence timeout reset present}
+TESTS=${TESTS:-basic render strings threads coherence timeout reset present objects entrypoints}
 for t in $TESTS; do
   # coherence calls the compat layer (CGL, IOSurface, hooked GL) directly instead of the wire protocol
   EXTRA=(); [ "$t" = coherence ] && EXTRA=(-I .build/host/gen "$(realpath "$LIB")" -lOpenGL "-Wl,-rpath,$(dirname "$(realpath "$LIB")")")

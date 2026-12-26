@@ -3,6 +3,8 @@
  * unavailable (see sb-gl-apple.h) and therefore never advertised to the guest. */
 #define _GNU_SOURCE 1
 #include "sb-egl.h"
+#include <unistd.h>
+#include <time.h>
 #include <GL/gl.h>
 #include <GL/glext.h>
 #include <stdlib.h>
@@ -128,33 +130,79 @@ void sb_emul_glFinishFenceAPPLE(GLuint name) { fence_wait(name, ~(GLuint64)0 >> 
 /* TestObject for non-fence objects: true once all commands issued before the *first* poll have completed. A fresh fence per
  * poll would never be signalled by the time it is tested (poll interval < GPU latency): a guest polling until TRUE would spin
  * forever.  So one pending sync per (object,name) is kept until it signals. */
-#define SB_OBJ_SLOTS 16
-static struct { struct sb_group *g; GLenum object; GLuint name; GLsync sync; } sb_obj_pending[SB_OBJ_SLOTS];
+/* One pending fence per (group, object, name), in a growable table.  Guests abandon entries (poll once, then delete/reuse/forget the object),
+ * so: entries are dropped on glDeleteTextures and group release; signaled entries nobody has polled for a while are reaped; a stale entry
+ * whose context did new work since its fence is re-armed ONCE (an old signaled fence must not answer TRUE for later work, yet polling must
+ * converge); and FALSE can never repeat for ever: after 5 s, or if no entry/fence can be made, glFinish and answer TRUE. */
+struct sb_obj { struct sb_group *g; GLenum object; GLuint name; GLsync sync; unsigned serial; int rearmed; double born, polled; };
+static struct sb_obj *sb_objs; static unsigned sb_nobjs, sb_capobjs;
 static pthread_mutex_t sb_obj_lock = PTHREAD_MUTEX_INITIALIZER;
+unsigned sb_gl_work_serial;                      /* bumped by the executor for every command that can write (passthrough-opengl-host.c) */
+static unsigned long sb_obj_rearms, sb_obj_reaped, sb_obj_forced;
+static double sb_obj_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec * 1e-6; }
+static int sb_obj_signaled(GLsync s) { GLenum r = glClientWaitSync(s, GL_SYNC_FLUSH_COMMANDS_BIT, 0); return r == GL_ALREADY_SIGNALED || r == GL_CONDITION_SATISFIED; }
+static int sb_obj_test_pending(void) { static int v = -1; if (v < 0) v = getenv("SNOWBRIDGE_TEST_OBJECT_PENDING") != NULL; return v; }  /* test: a new fence answers FALSE once */
+/* test hooks (tests/host-gl/objects.c): the 5 s cap, a name whose fence never signals, and an artificially long glFinish */
+static double sb_obj_cap_ms(void) { static double v = -1; if (v < 0) { const char *e = getenv("SNOWBRIDGE_TEST_OBJECT_CAP_MS"); v = e ? atof(e) : 5000; } return v; }
+static unsigned sb_obj_test_stuck(void) { static long v = -1; if (v < 0) { const char *e = getenv("SNOWBRIDGE_TEST_OBJECT_STUCK_NAME"); v = e ? atol(e) : 0; } return (unsigned)v; }
+static void sb_obj_test_finish_delay(void) { static int v = -1; if (v < 0) { const char *e = getenv("SNOWBRIDGE_TEST_OBJECT_FINISH_MS"); v = e ? atoi(e) : 0; } if (v > 0) usleep((useconds_t)v * 1000); }
+static GLsync sb_obj_fence(void)
+{
+    GLsync s = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    /* Submit it NOW.  A polling guest issues nothing else on this context, and on NVIDIA a zero-timeout wait with GL_SYNC_FLUSH_COMMANDS_BIT
+     * did not get it submitted: WindowServer polled one such fence for 45 s while the screen stood still (a blocking wait returned at once). */
+    if (s) glFlush();
+    return s;
+}
+static void sb_obj_remove(unsigned i, int delete_sync) { if (delete_sync) glDeleteSync(sb_objs[i].sync); sb_objs[i] = sb_objs[--sb_nobjs]; }
+/* test/diagnostic: table size and counters */
+__attribute__((visibility("default"))) void SBTestObjectStats(unsigned *entries, unsigned long *rearms, unsigned long *reaped, unsigned long *forced)
+{ pthread_mutex_lock(&sb_obj_lock); *entries = sb_nobjs; *rearms = sb_obj_rearms; *reaped = sb_obj_reaped; *forced = sb_obj_forced; pthread_mutex_unlock(&sb_obj_lock); }
 GLboolean sb_emul_glTestObjectAPPLE(GLenum object, GLuint name)
 {
     if (object == SB_GL_FENCE_APPLE) return fence_wait(name, 0);
     struct sb_group *g = cur_group(); if (!g) return GL_TRUE;
+    double now = sb_obj_now(); unsigned serial = __atomic_load_n(&sb_gl_work_serial, __ATOMIC_RELAXED);
+    int finish = 0;
     pthread_mutex_lock(&sb_obj_lock);
-    int slot = -1, free_slot = -1;
-    for (int i = 0; i < SB_OBJ_SLOTS; ++i) {
-        if (sb_obj_pending[i].sync && sb_obj_pending[i].g == g && sb_obj_pending[i].object == object && sb_obj_pending[i].name == name) { slot = i; break; }
-        if (!sb_obj_pending[i].sync && free_slot < 0) free_slot = i;
-    }
-    GLboolean done;
-    if (slot < 0) {
-        GLsync s = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-        GLenum r = glClientWaitSync(s, GL_SYNC_FLUSH_COMMANDS_BIT, 0);
-        done = r == GL_ALREADY_SIGNALED || r == GL_CONDITION_SATISFIED;
-        if (done || free_slot < 0) glDeleteSync(s);            /* (no slot: degrade to the old per-call fence) */
-        else sb_obj_pending[free_slot] = (typeof(sb_obj_pending[0])){ g, object, name, s };
+    unsigned i = 0; while (i < sb_nobjs && !(sb_objs[i].g == g && sb_objs[i].object == object && sb_objs[i].name == name)) ++i;
+    GLboolean done = GL_FALSE;
+    if (i < sb_nobjs) {
+        struct sb_obj *e = &sb_objs[i];
+        if (!e->rearmed && now - e->polled > 100 && serial != e->serial) {          /* abandoned and reused: the old fence does not cover the new work */
+            GLsync s = sb_obj_fence();
+            if (s) { glDeleteSync(e->sync); e->sync = s; e->serial = serial; e->rearmed = 1; e->born = now; ++sb_obj_rearms; }
+        }
+        e->polled = now;
+        done = sb_obj_signaled(e->sync) && !(name && name == sb_obj_test_stuck());
+        if (!done && now - e->born > sb_obj_cap_ms()) { finish = 1; done = GL_TRUE; ++sb_obj_forced; }
+        if (done) sb_obj_remove(i, 1);
     } else {
-        GLenum r = glClientWaitSync(sb_obj_pending[slot].sync, 0, 0);
-        done = r == GL_ALREADY_SIGNALED || r == GL_CONDITION_SATISFIED;
-        if (done) { glDeleteSync(sb_obj_pending[slot].sync); sb_obj_pending[slot].sync = 0; }
+        GLsync s = sb_obj_fence();
+        done = s && !sb_obj_test_pending() && sb_obj_signaled(s);
+        if (!done && s) {
+            /* reap this group's signaled entries that nobody asked about for 2 s (only this group's syncs are valid in this context) */
+            for (unsigned k = 0; k < sb_nobjs; ) if (sb_objs[k].g == g && now - sb_objs[k].polled > 2000 && sb_obj_signaled(sb_objs[k].sync)) { sb_obj_remove(k, 1); ++sb_obj_reaped; } else ++k;
+            if (sb_nobjs == sb_capobjs) { unsigned nc = sb_capobjs ? sb_capobjs * 2 : 32; struct sb_obj *t = nc <= 65536 ? realloc(sb_objs, nc * sizeof(*t)) : NULL; if (t) { sb_objs = t; sb_capobjs = nc; } }
+            if (sb_nobjs < sb_capobjs) sb_objs[sb_nobjs++] = (struct sb_obj){ g, object, name, s, serial, 0, now, now };
+            else { glDeleteSync(s); finish = 1; done = GL_TRUE; ++sb_obj_forced; }
+        } else if (s) glDeleteSync(s);
+        else { finish = 1; done = GL_TRUE; ++sb_obj_forced; }
     }
     pthread_mutex_unlock(&sb_obj_lock);
+    /* The entry is detached; wait for the GPU WITHOUT the lock: every guest process polls through this table, and one app's long job must
+     * not stall the others (WindowServer). */
+    if (finish) { sb_obj_test_finish_delay(); glFinish(); }
     return done;
+}
+/* the texture is gone: whatever was pending on its name must not answer for a later object with the same name */
+void sb_apple_texture_deleted(GLuint name)
+{
+    if (!__atomic_load_n(&sb_nobjs, __ATOMIC_RELAXED)) return;
+    struct sb_group *g = cur_group(); if (!g) return;
+    pthread_mutex_lock(&sb_obj_lock);
+    for (unsigned k = 0; k < sb_nobjs; ) if (sb_objs[k].g == g && sb_objs[k].object == GL_TEXTURE && sb_objs[k].name == name) sb_obj_remove(k, 1); else ++k;
+    pthread_mutex_unlock(&sb_obj_lock);
 }
 void sb_emul_glFinishObjectAPPLE(GLenum object, GLint name)
 {
@@ -226,6 +274,6 @@ void sb_hook_glEnd(void)
 static void obj_pending_forget(struct sb_group *g)
 {
     pthread_mutex_lock(&sb_obj_lock);
-    for (int i = 0; i < SB_OBJ_SLOTS; ++i) if (sb_obj_pending[i].g == g) sb_obj_pending[i].sync = 0;   /* syncs die with the share group */
+    for (unsigned k = 0; k < sb_nobjs; ) if (sb_objs[k].g == g) sb_obj_remove(k, 0); else ++k;   /* syncs die with the share group */
     pthread_mutex_unlock(&sb_obj_lock);
 }

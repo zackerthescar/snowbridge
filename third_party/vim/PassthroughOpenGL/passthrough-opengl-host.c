@@ -3196,6 +3196,7 @@ static int SBOplogEnabled(void){static int v=-1;if(v<0)v=getenv("SNOWBRIDGE_GL_O
 void sb_iosurface_note_draw_after(void);
 void sb_iosurface_publish_current(void);
 unsigned SBCGLResetStatus(unsigned);
+extern unsigned sb_gl_work_serial;
 static int SBOpMayWrite(uint32_t op){return op<SB_WRITEOPS_N?sb_op_writes[op]:(op==DG_DRAW||op==DG_DRAW_INSTANCED_ARRAYS);}
 static int DGInterpretObserved(struct DGInterpreter *,int,struct DGMessage *);
 static int DGInterpret(struct DGInterpreter *s,int fd,struct DGMessage *m)
@@ -3206,7 +3207,7 @@ static int DGInterpret(struct DGInterpreter *s,int fd,struct DGMessage *m)
     uint32_t op=m->op;
     if(sb_slow_done)sb_slow_done=0;else SBTestSlowOp(op,m->args[0]);
     int r=DGInterpretObserved(s,fd,m);
-    if(SBOpMayWrite(op))sb_iosurface_note_draw_after();
+    if(SBOpMayWrite(op)){sb_iosurface_note_draw_after();__atomic_add_fetch(&sb_gl_work_serial,1,__ATOMIC_RELAXED);}
     if(op==DG_OP_finish||op==DG_OP_flush||op==DG_FLUSH_DRAWABLE_STATE||op==DG_FLUSH_IOSURFACE_STATE||(m->flags&DG_REPLY)||op==DG_DESTROY)sb_iosurface_publish_current();
     /* GPU reset detection: after commands that wait for the GPU (replies, finish) and every 256th command otherwise. */
     {static __thread unsigned count;

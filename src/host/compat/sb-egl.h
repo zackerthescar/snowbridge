@@ -55,6 +55,7 @@ struct sb_probe { int ok; int major, minor, is_core_only; char *extensions; /* s
 const struct sb_probe *sb_gl_probe(void);
 int sb_probe_has_extension(const char *name);
 void sb_apple_group_released(struct sb_group *g);   /* apple_emul.c */
+void sb_apple_texture_deleted(unsigned name);       /* apple_emul.c: glDeleteTextures hook */
 void sb_pixelstore_group_released(struct sb_group *g);  /* pixelstore.c */
 void sb_texattr_forget(GLuint tex);                      /* pixelstore.c: glDeleteTextures hook */
 /* IOSurface hooks (cgl_iosurface.c) */
