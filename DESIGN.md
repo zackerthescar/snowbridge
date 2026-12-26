@@ -118,7 +118,7 @@ The guest VRAM mirror is off while a consumer is registered (SBPresentSetMirror)
 | case | baseline | target |
 |---|---|---|
 | framemark full screen 2560x1440, displayed fps | ~30 | 60 |
-| Finder window drag 1280x800 / 2560x1440 | 22-24 / ~4 | 60 / 60 (>= 45 acceptable) |
+| Finder window drag 1280x800 / 2560x1440 | RETRACTED 2026-12-26 (test pointer missed the title bar); to be re-measured | 60 / 60 (>= 45 acceptable) |
 | swap-to-scanout p50 at 1440p | 26-28 ms | <= 17 ms |
 | CPU copies per presented frame (iosurface/alias counters) | >= 1 full window | 0 |
 | vsync=1 | does not throttle | guest swaps paced to VBL |
