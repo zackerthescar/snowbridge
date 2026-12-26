@@ -40,9 +40,13 @@ static GLenum DGDisplaySubmitSealedMirror(const void *owner,struct DGSurfaceSnap
         struct timespec t1;clock_gettime(CLOCK_MONOTONIC,&t1);
         if(!SBDisplayAvailable() || (t1.tv_sec-t0.tv_sec)*1000L+(t1.tv_nsec-t0.tv_nsec)/1000000L>limit_ms)return GL_INVALID_OPERATION;
     }
+    /* Lion and later present the whole primary without MIRROR: on macOS hosts the display agent's own window shows it.  Here the
+     * framebuffer is the only display, so such a version goes to its start (the drivers keep the framebuffer at offset 0, rows
+     * packed).  Accepting it without copying left the guest on its boot console. */
+    if(!mirror){mirror_offset=0;mirror_pitch=(uint32_t)v->width*4;}
     pthread_mutex_lock(&sb_scanout.lock);
     GLenum error=GL_NO_ERROR;
-    if(mirror && sb_scanout.vram){
+    if(sb_scanout.vram){
         uint32_t w=v->width,h=v->height;
         if(!v->storage || mirror_pitch<(uint64_t)w*4 || mirror_offset>sb_scanout.bytes ||
            (uint64_t)(h-1)*mirror_pitch+(uint64_t)w*4>sb_scanout.bytes-mirror_offset)error=GL_INVALID_VALUE;
