@@ -6,11 +6,9 @@
  *   two render targets; IOSurface as a GLSL sampler2DRect source; drawing into an IOSurface through an FBO and reading its
  *   memory back; the same surface shared by two streams (two share groups) both ways without CPU copies.
  *
- * Results when written (NVIDIA 620.85.02, 2026-12-26), all in 3.2 and 4.1 -- the rest passes:
- *   1. glBindBufferBase(GL_UNIFORM_BUFFER) raises GL_INVALID_OPERATION (the executor calls glBindBufferBaseEXT, which only
- *      takes transform-feedback targets on NVIDIA), so uniform blocks do not work; also in legacy contexts.
- *   2. a surface shared by two streams is refreshed from CPU memory (+2) in core contexts; a legacy context does not.
- *   3. glBegin in a core context returns GL_INVALID_OPERATION and then the whole stream stops answering.
+ * When written, three things failed here (NVIDIA 620.85.02, 2026-12-26).  Fixed since: uniform buffers could not be bound
+ * (glBindBufferBaseEXT withheld, and NVIDIA's ignores GL_UNIFORM_BUFFER), and glBegin in a core context killed the stream.
+ * Still failing: a surface shared by two streams is refreshed from CPU memory (+2) in core contexts, not in legacy ones.
  *
  * NOT covered yet (the list; add as clients or the presenter need them):
  *   - IOSurface plane/format variants in core: BGRA8 is the only one here (L8, LA8, R8, RG8, YCbCr 422, RGB10_A2, half float)
@@ -143,6 +141,14 @@ static void t_uniform_block(struct W *w, uint32_t c, uint32_t vbo)
     clear(w, c, 0, 0, 0);
     draw(w, c, (struct draw){ .mode = GL_TRIANGLE_FAN, .count = 4 }, &a, NULL, 1);
     NO_ERROR_(w, c, "uniform block"); read_back(w, c); CHECK_PX(10, 24, 0, 255, 0, "uniform block colour");
+    /* glBindBufferRange at an offset (256 satisfies every driver's alignment) */
+    float two[68] = { 0 }; two[64 + 2] = two[64 + 3] = 1;                        /* offset 256: blue */
+    uint32_t ranged = buffer(w, c, GL_UNIFORM_BUFFER, two, sizeof two);
+    { uint64_t a5[16] = { GL_UNIFORM_BUFFER, 3, ranged, 256, 16 }; w_send(w, DG_OP_bind_buffer_range_EXT, c, 0, a5, NULL, 0, NULL); }
+    NO_ERROR_(w, c, "glBindBufferRange(GL_UNIFORM_BUFFER)");
+    clear(w, c, 0, 0, 0);
+    draw(w, c, (struct draw){ .mode = GL_TRIANGLE_FAN, .count = 4 }, &a, NULL, 1);
+    read_back(w, c); CHECK_PX(10, 24, 0, 0, 255, "uniform block from a buffer range");
 }
 static void t_fixed_function_refused(struct W *w, uint32_t c)
 {
@@ -233,6 +239,20 @@ static void t_two_targets(struct W *w, uint32_t c, uint32_t vbo)
     sample(w, c, vbo, t0); read_back(w, c); CHECK_PX(10, 24, 0, 255, 0, "target 0");
     sample(w, c, vbo, t1); read_back(w, c); CHECK_PX(10, 24, 255, 0, 255, "target 1");
 }
+/* glFramebufferTexture (no texture target) */
+static void t_framebuffer_texture(struct W *w, uint32_t c, uint32_t vbo)
+{
+    uint32_t tex = rect_texture(w, c);
+    { uint64_t a[16] = { GL_TEXTURE_RECTANGLE, 0, GL_RGBA8, 4, 4, 0, GL_BGRA, GL_UNSIGNED_BYTE }; w_send(w, DG_OP_tex_image2D, c, 0, a, NULL, 0, NULL); }
+    uint32_t f = w_gen1(w, c, DG_OP_gen_framebuffers_EXT);
+    w_op(w, c, DG_OP_bind_framebuffer_EXT, GL_FRAMEBUFFER, f, 0, 0);
+    w_op(w, c, DG_OP_framebuffer_texture_EXT, GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, tex, 0);
+    NO_ERROR_(w, c, "glFramebufferTexture");
+    CHECK((uint32_t)w_call(w, c, DG_OP_check_framebuffer_status_EXT, GL_FRAMEBUFFER, 0, 0, 0).result == GL_FRAMEBUFFER_COMPLETE);
+    clear(w, c, 1, 1, 0);
+    w_op(w, c, DG_OP_bind_framebuffer_EXT, GL_FRAMEBUFFER, 0, 0, 0);
+    sample(w, c, vbo, tex); read_back(w, c); CHECK_PX(10, 24, 255, 255, 0, "drawn through glFramebufferTexture");
+}
 static void t_iosurface(struct W *w, uint32_t c, uint32_t vbo)
 {
     uint32_t tex = rect_texture(w, c);
@@ -303,9 +323,10 @@ int main(int argc, char **argv)
         t_fence(&w, c);
         t_msaa_resolve(&w, c, vbo);
         t_two_targets(&w, c, vbo);
+        t_framebuffer_texture(&w, c, vbo);
         t_iosurface(&w, c, vbo);
         t_shared_surface(lib, &w, c, vbo, P[i].profile, 7000 + (uint32_t)i);
-        t_fixed_function_refused(&w, c);      /* last: today it takes the stream down */
+        t_fixed_function_refused(&w, c);      /* last: a regression here takes the stream down */
         printf("core %s: %d failed\n", P[i].name, g_fail - before);
         w_close(&w);
     }

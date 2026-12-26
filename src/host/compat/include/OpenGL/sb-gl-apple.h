@@ -22,6 +22,15 @@ GLAPI void APIENTRY glVertexPointSizefAPPLE (GLfloat size); /* SB_REQUIRES GL_AP
 #ifdef __cplusplus
 extern "C" {
 #endif
+/* EXT names the guest sends that are core functionality under the same signature.  Call the core function: the host need
+ * not advertise the EXT string (NVIDIA lists no GL_EXT_transform_feedback), and NVIDIA's glBindBufferBaseEXT/RangeEXT
+ * silently ignore GL_UNIFORM_BUFFER, so uniform blocks could not be bound at all. */
+void sb_emul_glBindBufferBaseEXT(GLenum target, GLuint index, GLuint buffer); /* SB_EMULATE glBindBufferBaseEXT sb_emul_glBindBufferBaseEXT : GL_VERSION_3_0 */
+void sb_emul_glBindBufferRangeEXT(GLenum target, GLuint index, GLuint buffer, GLintptr offset, GLsizeiptr size); /* SB_EMULATE glBindBufferRangeEXT sb_emul_glBindBufferRangeEXT : GL_VERSION_3_0 */
+void sb_emul_glBeginTransformFeedbackEXT(GLenum mode);          /* SB_EMULATE glBeginTransformFeedbackEXT sb_emul_glBeginTransformFeedbackEXT : GL_VERSION_3_0 */
+void sb_emul_glEndTransformFeedbackEXT(void);                   /* SB_EMULATE glEndTransformFeedbackEXT sb_emul_glEndTransformFeedbackEXT : GL_VERSION_3_0 */
+void sb_emul_glGetTransformFeedbackVaryingEXT(GLuint program, GLuint index, GLsizei bufSize, GLsizei *length, GLsizei *size, GLenum *type, char *name); /* SB_EMULATE glGetTransformFeedbackVaryingEXT sb_emul_glGetTransformFeedbackVaryingEXT : GL_VERSION_3_0 */
+void sb_emul_glFramebufferTextureEXT(GLenum target, GLenum attachment, GLuint texture, GLint level); /* SB_EMULATE glFramebufferTextureEXT sb_emul_glFramebufferTextureEXT : GL_VERSION_3_2 */
 void sb_emul_glBindVertexArrayAPPLE(GLuint array);          /* SB_EMULATE glBindVertexArrayAPPLE sb_emul_glBindVertexArrayAPPLE : GL_VERSION_3_0, GL_ARB_vertex_array_object */
 void sb_emul_glDeleteVertexArraysAPPLE(GLsizei n, const GLuint *arrays); /* SB_EMULATE glDeleteVertexArraysAPPLE sb_emul_glDeleteVertexArraysAPPLE : GL_VERSION_3_0, GL_ARB_vertex_array_object */
 void sb_emul_glGenVertexArraysAPPLE(GLsizei n, GLuint *arrays); /* SB_EMULATE glGenVertexArraysAPPLE sb_emul_glGenVertexArraysAPPLE : GL_VERSION_3_0, GL_ARB_vertex_array_object */

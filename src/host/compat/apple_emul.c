@@ -12,6 +12,14 @@
 
 /* GL_APPLE_vertex_array_object == GL_ARB_vertex_array_object (names, bind-creates, state set). */
 void sb_emul_glBindVertexArrayAPPLE(GLuint a) { glBindVertexArray(a); }
+/* EXT entry points with a core twin (see sb-gl-apple.h) */
+void sb_emul_glBindBufferBaseEXT(GLenum t, GLuint i, GLuint b) { glBindBufferBase(t, i, b); }
+void sb_emul_glBindBufferRangeEXT(GLenum t, GLuint i, GLuint b, GLintptr o, GLsizeiptr n) { glBindBufferRange(t, i, b, o, n); }
+void sb_emul_glBeginTransformFeedbackEXT(GLenum mode) { glBeginTransformFeedback(mode); }
+void sb_emul_glEndTransformFeedbackEXT(void) { glEndTransformFeedback(); }
+void sb_emul_glGetTransformFeedbackVaryingEXT(GLuint p, GLuint i, GLsizei bs, GLsizei *len, GLsizei *size, GLenum *type, char *name)
+{ glGetTransformFeedbackVarying(p, i, bs, len, size, type, name); }
+void sb_emul_glFramebufferTextureEXT(GLenum t, GLenum att, GLuint tex, GLint level) { glFramebufferTexture(t, att, tex, level); }
 void sb_emul_glDeleteVertexArraysAPPLE(GLsizei n, const GLuint *a) { glDeleteVertexArrays(n, a); }
 void sb_emul_glGenVertexArraysAPPLE(GLsizei n, GLuint *a) { glGenVertexArrays(n, a); }
 GLboolean sb_emul_glIsVertexArrayAPPLE(GLuint a) { return glIsVertexArray(a); }

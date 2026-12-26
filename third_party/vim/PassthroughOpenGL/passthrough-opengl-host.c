@@ -3064,6 +3064,9 @@ static int DGInterpretCommand(struct DGInterpreter *s,int fd,struct DGMessage *m
         }
     }
     else if(m->op==DG_DRAW || m->op==DG_DRAW_INSTANCED_ARRAYS) error=DGHostDraw(context,m);
+    /* SnowBridge: a core context has no Begin/End. The codec would mark the context inside one although the host refused
+     * glBegin, and every later out-of-Begin command would then close the guest's stream. Raise the error Apple raises. */
+    else if(m->op==DG_OP_begin && context->profile!=kCGLOGLPVersion_Legacy) { if(!context->error)context->error=GL_INVALID_OPERATION; }
     else error=DGExecute(context,m,&reply);
 #ifdef VIM_GL_DRAW_WITNESS
     if(!error)DGTraceDrawWitness(context,m);
