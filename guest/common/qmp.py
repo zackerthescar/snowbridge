@@ -4,9 +4,16 @@ import json
 import socket
 import time
 
-# Measured on Mac OS X 10.6/10.7 guests with usb-tablet + -vga std (and OVMF GOP 1024x768):
-# the HID driver stretches the 0..32767 range, guest_px = a*requested_px + b.
-DEFAULT_CAL = (1.177, -91.4, 1.178, -69.6)
+# Guests booted through guest/mac/build-esp.py set the tablet driver's AbsoluteAxisBoundsRemovalPercentage to 0, so a
+# requested position is where the pointer goes.  Without that (SB_TABLET_FIX=0, or a guest we do not boot) Apple's
+# IOHIDEventDriver stretches by 1/0.85 about the screen centre: pass cal=tablet_cal_unfixed(w, h).
+DEFAULT_CAL = (1, 0, 1, 0)
+
+
+def tablet_cal_unfixed(w, h):
+    """(ax, bx, ay, by) with guest_px = a * requested_px + b for an untouched Mac OS X guest at w x h"""
+    return 1.1765, -0.08824 * w, 1.1765, -0.08824 * h
+
 
 # QKeyCode names for characters
 _SHIFT = {c: k for c, k in zip('~!@#$%^&*()_+{}|:"<>?', '`1234567890-=[]\\;\',./')}
@@ -77,9 +84,8 @@ class QMP:
 
     def move(self, x, y, w=1024, h=768):
         """Absolute pointer move in screen pixels (usb-tablet, 0..32767)."""
-        # self.cal = (ax, bx, ay, by): guest_px = a * requested_px + b  (measured per guest OS)
-        # The stretch is about the screen centre, so the offsets scale with the mode (DEFAULT_CAL's are 1024x768 pixels).
-        ax, bx, ay, by = getattr(self, "cal", (DEFAULT_CAL[0], DEFAULT_CAL[1] * w / 1024, DEFAULT_CAL[2], DEFAULT_CAL[3] * h / 768))
+        # self.cal = (ax, bx, ay, by): guest_px = a * requested_px + b
+        ax, bx, ay, by = getattr(self, "cal", DEFAULT_CAL)
         x = min(max((x - bx) / ax, 0), w - 1)
         y = min(max((y - by) / ay, 0), h - 1)
         ev = [{"type": "abs", "data": {"axis": "x", "value": int(x * 32767 / (w - 1))}},

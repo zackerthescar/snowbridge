@@ -189,6 +189,40 @@ def accel_dir(os_name):
     return d
 
 
+TABLET_KEXT = "SnowBridgeTablet.kext"
+
+
+def tablet_fix():
+    return os.environ.get("SB_TABLET_FIX") != "0"      # =0: leave Apple's trimming in place (A/B)
+
+
+def tablet_kext_info():
+    """Codeless kext.  Apple's IOHIDEventDriver trims 15 % off the logical range of absolute axes (meant for joysticks),
+    which stretches QEMU's usb-tablet by 1/0.85 about the screen centre: the guest pointer is not where the host pointer
+    is.  Same driver, matched with a higher score for that tablet, with the trimming set to 0."""
+    return {
+        "CFBundleIdentifier": "net.snowbridge.kext.SnowBridgeTablet", "CFBundleName": "SnowBridgeTablet",
+        "CFBundlePackageType": "KEXT", "CFBundleShortVersionString": "1.0", "CFBundleVersion": "1.0",
+        "OSBundleRequired": "Root",
+        "IOKitPersonalities": {"QEMU USB Tablet": {
+            "CFBundleIdentifier": "com.apple.iokit.IOHIDFamily", "IOClass": "IOHIDEventDriver",
+            "IOProviderClass": "IOHIDInterface", "VendorID": 0x0627, "ProductID": 1,
+            "PrimaryUsagePage": 1, "PrimaryUsage": 2,     # the keyboard has the same ids
+            "IOProbeScore": 5000, "AbsoluteAxisBoundsRemovalPercentage": 0}}}
+
+
+def add_tablet(c, dest):
+    """Every configuration (VIM or not, installer included): the pointer must be where the host's is."""
+    if not tablet_fix():
+        return
+    os.makedirs(os.path.join(dest, TABLET_KEXT, "Contents"), exist_ok=True)
+    with open(os.path.join(dest, TABLET_KEXT, "Contents", "Info.plist"), "wb") as f:
+        plistlib.dump(tablet_kext_info(), f)
+    c["Kernel"]["Add"].append({
+        "Arch": "x86_64", "BundlePath": TABLET_KEXT, "Comment": "SnowBridge usb-tablet calibration", "Enabled": True,
+        "ExecutablePath": "", "PlistPath": "Contents/Info.plist", "MaxKernel": "", "MinKernel": ""})
+
+
 def install_vim_kexts(dest, os_name, gpu_presentation=False):
     """Copy the prebuilt kexts into <esp>/EFI/OC/Kexts, applying VIM's personality edits."""
     src = _vim_kexts(os_name)

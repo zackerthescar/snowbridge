@@ -206,3 +206,16 @@ EGL config). `guest/mac/launch.sh` therefore never selects `gl=on` outside a Way
 The framebuffer kext has a virtual 60 Hz VBL (`FB/VMsvga2VBL.inc`), a free-running guest timer consumed by
 IOGraphics/WindowServer; it is not tied to host presentation. The accelerator's `set_swap_interval` is a no-op and
 `set_surface_vsync_options` returns unsupported; the host CGL drops `kCGLCPSwapInterval`. Nothing blocks a swap.
+
+## Pointer position (usb-tablet)
+Apple's IOHIDEventDriver removes `AbsoluteAxisBoundsRemovalPercentage` (default 15) percent of the logical range of an absolute
+axis, meant for joysticks. For QEMU's `usb-tablet` that stretches the pointer by 1/0.85 about the screen centre: a click lands
+up to 91 px (1280x800) or 181 px (2560x1440) from the host pointer. Every ESP built by `guest/mac/build-esp.py` injects the
+codeless `SnowBridgeTablet.kext` (`guest/mac/config/oc_config.py`), which matches the tablet (0627:0001, mouse usage) with the
+same Apple driver and the value 0. `SB_TABLET_FIX=0` leaves Apple's trimming in place; scripts that send positions over QMP to
+such a guest pass `q.cal = qmp.tablet_cal_unfixed(w, h)`.
+
+Check: `tests/device/pointer-test.py sl|lion WxH` (QEMU GTK window on a private Xvfb, host pointer moved by xdotool, guest
+`CGEventGetLocation`). Measured: SL at 1280x800 and 2560x1440 and Lion at 1280x800: worst error 1 px with the fix, 91/181 px
+(stretch 1.177) without; clicks, wheel and keys arrive as before. Not measured: Sierra (the same driver property exists in
+later IOHIDFamily sources; unverified), the installer boot.

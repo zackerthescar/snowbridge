@@ -117,6 +117,7 @@ def main():
                     else open(fetch_hfsplus(), "rb").read())
     if a.vim:
         oc_config.install_vim_kexts(os.path.join(oc, "Kexts"), a.os, a.gpu_presentation)
+    oc_config.add_tablet(cfg, os.path.join(oc, "Kexts"))
     cfg["UEFI"]["Drivers"] = [{"Path": d, "Enabled": True, "Arguments": "", "Comment": "",
                                "LoadEarly": False} for d in drivers]
     if a.picker != "Builtin":
