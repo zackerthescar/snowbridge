@@ -39,6 +39,12 @@
 #include "qemu/sockets.h"
 #include <netinet/tcp.h>
 #include "vmware_passthrough_opengl_transport.h"
+#ifdef CONFIG_GBM
+#include "ui/egl-helpers.h"
+#include "ui/dmabuf.h"
+#endif
+#include "sb-present.h"
+#include "sb-present-probe.h" /* tests/guest-gl/present.py meter; inert without SNOWBRIDGE_PRESENT_PROBE */
 #ifdef __APPLE__
 #include "vim-vram-memory.h"
 #endif
@@ -70,6 +76,10 @@ struct vmsvga_state_s {
     bool legacy_panel_large_scanout;
     PCIDevice *legacy_panel_pci;
     void *sb_present; /* SnowBridge: struct SBPresent */
+    struct SBGl *sb_gl; /* SnowBridge: zero-copy presentation consumer (gl-present=on) */
+    bool sb_gl_requested;
+    DisplaySurface *sb_shadow;
+    QEMUBH *sb_gl_bh;
     uint32_t passthrough_opengl_next;
     uint64_t passthrough_opengl_epoch;
     struct VIMPassthroughOpenGLNotify *passthrough_opengl_notifications[256];
@@ -143,6 +153,14 @@ static uint32_t vmsvga_framebuffer_pitch(struct vmsvga_state_s *s)
 }
 
 static bool vmsvga_check_size(struct vmsvga_state_s *s);
+/* While the console scans out GPU frames (gl-present) QEMU reports no 2D surface, but keeps the object until the next
+ * qemu_console_set_surface: register reads and FIFO blits keep using it. */
+static inline DisplaySurface *vmsvga_surface(struct vmsvga_state_s *s)
+{
+    DisplaySurface *surface = qemu_console_surface(s->vga.con);
+    return surface ? surface : s->sb_shadow;
+}
+
 #include "vmware_passthrough_opengl.inc"
 
 #define TYPE_VMWARE_SVGA "vmware-svga"
@@ -544,10 +562,13 @@ static bool vmsvga_vram_holds_old_mode(struct vmsvga_state_s *s)
     return true;
 }
 
+static bool sb_gl_presenting(struct SBGl *g);
+static int sb_gl_update_display(struct SBGl *g);
+static void sb_gl_disable(struct SBGl *g);
 static inline void vmsvga_update_rect(struct vmsvga_state_s *s,
                                       int x, int y, int w, int h)
 {
-    DisplaySurface *surface = qemu_console_surface(s->vga.con);
+    DisplaySurface *surface = vmsvga_surface(s);
     int line;
     int bypl, src_bypl;
     int width;
@@ -555,6 +576,9 @@ static inline void vmsvga_update_rect(struct vmsvga_state_s *s,
     uint8_t *src;
     uint8_t *dst;
 
+    if (sb_gl_presenting(s->sb_gl)) {
+        return;    /* the console shows the GPU's frames, not the framebuffer */
+    }
     if (!vmsvga_verify_rect(surface, __func__, x, y, w, h)) {
         if (s->mode_switch_pending) {
             /* A full-screen VRAM copy now would publish old-mode rows. */
@@ -585,6 +609,8 @@ static inline void vmsvga_update_rect(struct vmsvga_state_s *s,
         s->mode_switch_pending = false;
         vmsvga_release_old_mode(s);
     }
+    sb_present_probe(surface_data(surface), surface_stride(surface), surface_width(surface), surface_height(surface),
+                     x, y, w, h);
     qemu_console_update(s->vga.con, x, y, w, h);
 }
 
@@ -627,7 +653,7 @@ static inline void vmsvga_update_rect_delayed(struct vmsvga_state_s *s,
 static inline int vmsvga_copy_rect(struct vmsvga_state_s *s,
                 int x0, int y0, int x1, int y1, int w, int h)
 {
-    DisplaySurface *surface = qemu_console_surface(s->vga.con);
+    DisplaySurface *surface = vmsvga_surface(s);
     uint8_t *vram = s->vga.vram_ptr;
     int bypl = vmsvga_framebuffer_pitch(s);
     int bypp = surface_bytes_per_pixel(surface);
@@ -665,7 +691,7 @@ static inline int vmsvga_copy_rect(struct vmsvga_state_s *s,
 static inline int vmsvga_fill_rect(struct vmsvga_state_s *s,
                 uint32_t c, int x, int y, int w, int h)
 {
-    DisplaySurface *surface = qemu_console_surface(s->vga.con);
+    DisplaySurface *surface = vmsvga_surface(s);
     int bypl = vmsvga_framebuffer_pitch(s);
     int width = surface_bytes_per_pixel(surface) * w;
     int line = h;
@@ -1075,7 +1101,7 @@ static uint32_t vmsvga_value_read(void *opaque, uint32_t address)
 {
     uint32_t caps;
     struct vmsvga_state_s *s = opaque;
-    DisplaySurface *surface = qemu_console_surface(s->vga.con);
+    DisplaySurface *surface = vmsvga_surface(s);
     PixelFormat pf;
     uint32_t ret;
 
@@ -1096,7 +1122,7 @@ static uint32_t vmsvga_value_read(void *opaque, uint32_t address)
          * 640x480 default. Refresh the VGA state first so the answer never depends on an attached UI. */
         if (!s->enable) {
             s->vga.hw_ops->gfx_update(&s->vga);
-            surface = qemu_console_surface(s->vga.con);
+            surface = vmsvga_surface(s);
         }
         if (s->index == SVGA_REG_WIDTH) {
             ret = s->new_width ? s->new_width : surface_width(surface);
@@ -1525,7 +1551,7 @@ static void vmsvga_bios_write(void *opaque, uint32_t address, uint32_t data)
 
 static inline bool vmsvga_check_size(struct vmsvga_state_s *s)
 {
-    DisplaySurface *surface = qemu_console_surface(s->vga.con);
+    DisplaySurface *surface = vmsvga_surface(s);
     uint32_t stride = vmsvga_framebuffer_pitch(s);
 
     /* The larger research mode must remain backed by the actual aperture,
@@ -1550,7 +1576,7 @@ static inline bool vmsvga_check_size(struct vmsvga_state_s *s)
              * pixels, not an alias of VRAM that the next guest frame can
              * overwrite before the asynchronous app listener copies it.
              * GPU-primary scanout still bypasses this software fallback. */
-            DisplaySurface *previous = qemu_console_surface(s->vga.con);
+            DisplaySurface *previous = vmsvga_surface(s);
             if (previous && !surface_is_placeholder(previous) &&
                 surface_bits_per_pixel(previous) == 32 &&
                 (!s->mode_switch_pending || !s->mode_switch_image)) {
@@ -1586,6 +1612,11 @@ static inline bool vmsvga_check_size(struct vmsvga_state_s *s)
 static bool vmsvga_update_display(void *opaque)
 {
     struct vmsvga_state_s *s = opaque;
+    int presented = sb_gl_update_display(s->sb_gl);
+
+    if (presented >= 0) {
+        return presented;
+    }
 
     if (!s->enable || !s->config) {
         /* in standard vga mode */
@@ -1608,7 +1639,7 @@ static bool vmsvga_update_display(void *opaque)
             /* The first update after a mode change must also initialize the
              * owned scanout; update_rect_flush intentionally drops old-mode
              * rectangles while invalidated. */
-            DisplaySurface *surface = qemu_console_surface(s->vga.con);
+            DisplaySurface *surface = vmsvga_surface(s);
             if (s->mode_switch_pending) {
                 qemu_console_update(s->vga.con, 0, 0, surface_width(surface),
                                     surface_height(surface));
@@ -1625,7 +1656,7 @@ static bool vmsvga_update_display(void *opaque)
          * exists. A changed byte in an old-pitch boot console (e.g. a spinner)
          * is not a completed new-pitch frame. Keep the fitted image until
          * UPDATE publishes one, rather than expose stripes after three seconds. */
-        DisplaySurface *surface = qemu_console_surface(s->vga.con);
+        DisplaySurface *surface = vmsvga_surface(s);
         vmsvga_update_rect(s, 0, 0, surface_width(surface), surface_height(surface));
     }
 
@@ -1637,6 +1668,7 @@ static void vmsvga_reset(DeviceState *dev)
     struct pci_vmsvga_state_s *pci = VMWARE_SVGA(dev);
     struct vmsvga_state_s *s = &pci->chip;
 
+    sb_gl_disable(s->sb_gl);
     vmsvga_passthrough_opengl_reset(s);
     s->mode_switch_pending = false;
     vmsvga_release_old_mode(s);
@@ -1672,6 +1704,14 @@ static void vmsvga_invalidate_display(void *opaque)
     }
 
     s->invalidated = 1;
+}
+
+static void vmsvga_gl_block(void *opaque, bool block)
+{
+    struct vmsvga_state_s *s = opaque;
+    if (!block && s->sb_gl) {
+        qemu_bh_schedule(s->sb_gl_bh);
+    }
 }
 
 static void vmsvga_text_update(void *opaque, uint32_t *chardata)
@@ -1768,6 +1808,7 @@ static const GraphicHwOps vmsvga_ops = {
     .gfx_update  = vmsvga_update_display,
     .text_update = vmsvga_text_update,
     .ui_info     = vmsvga_ui_info,
+    .gl_block    = vmsvga_gl_block,
 };
 
 static void vmsvga_init(DeviceState *dev, struct vmsvga_state_s *s,
@@ -1907,7 +1948,7 @@ static void sb_present_bh(void *opaque)
     p->pending = false;
     qemu_mutex_unlock(&p->lock);
     if (pending && p->s->enable && p->s->config) {
-        DisplaySurface *surface = qemu_console_surface(p->s->vga.con);
+        DisplaySurface *surface = vmsvga_surface(p->s);
         if (pitch != vmsvga_framebuffer_pitch(p->s)) {
             /* The library wrote rows with a pitch other than the mode's: do not trust x/y, refresh everything */
             vmsvga_update_rect(p->s, 0, 0, surface_width(surface), surface_height(surface));
@@ -1937,6 +1978,8 @@ static void sb_present_dirty(void *opaque, uint64_t offset, uint32_t pitch, uint
     qemu_mutex_unlock(&p->lock);
     qemu_bh_schedule(p->bh);
 }
+#include "sb_present_gl.inc"
+
 static void sb_present_register(struct vmsvga_state_s *s)
 {
 #if defined(VIM_GL_INPROCESS)
@@ -2032,6 +2075,15 @@ static void pci_vmsvga_realize(PCIDevice *dev, Error **errp)
                      &s->chip.fifo_ram);
     if (s->chip.passthrough_opengl_bridge) {
         sb_present_register(&s->chip);
+        if (s->chip.sb_gl_requested) {
+            s->chip.sb_gl = sb_gl_register(&s->chip, vim_passthrough_opengl_library);
+            s->chip.sb_gl_bh = s->chip.sb_gl ? s->chip.sb_gl->bh : NULL;
+            if (s->chip.sb_gl) {
+                object_property_add_uint64_ptr(OBJECT(dev), "x-gl-present-frames", &s->chip.sb_gl->frames, OBJ_PROP_FLAG_READ);
+                object_property_add_uint64_ptr(OBJECT(dev), "x-gl-present-dropped", &s->chip.sb_gl->dropped, OBJ_PROP_FLAG_READ);
+                object_property_add_uint64_ptr(OBJECT(dev), "x-gl-present-fallbacks", &s->chip.sb_gl->fallbacks, OBJ_PROP_FLAG_READ);
+            }
+        }
     }
 }
 
@@ -2043,6 +2095,10 @@ static void pci_vmsvga_exit(PCIDevice *dev)
      * Never cancel a GPU use and call that a completed backing release. */
     s->legacy_panel_irq_enabled = false;
     sb_present_unregister(s);
+    if (s->sb_gl) {
+        sb_gl_exit();
+        sb_gl_disable(s->sb_gl);
+    }
     vmsvga_release_old_mode(s);
     vmsvga_passthrough_opengl_reset(s);
     if (s->passthrough_opengl_bridge) {
@@ -2062,6 +2118,7 @@ static const Property vga_vmware_properties[] = {
     DEFINE_PROP_UINT32("passthrough-opengl-ui-scale", struct pci_vmsvga_state_s,
                        chip.legacy_panel_scale, 1),
     DEFINE_PROP_STRING("gl-library", struct pci_vmsvga_state_s, gl_library),
+    DEFINE_PROP_BOOL("gl-present", struct pci_vmsvga_state_s, chip.sb_gl_requested, false),
     DEFINE_PROP_BOOL("gl-async", struct pci_vmsvga_state_s, chip.passthrough_opengl_async, true),
     DEFINE_PROP_UINT32("gl-sync-budget-us", struct pci_vmsvga_state_s, chip.passthrough_opengl_budget_us, 2000),
     DEFINE_PROP_BOOL("event-scanout", struct pci_vmsvga_state_s, event_scanout, false),

@@ -11,7 +11,8 @@ place() { # src dst
   if [ "$MODE" = symlink ]; then ln -s "$(realpath "$1")" "$2"; else cp "$1" "$2"; chmod u+w "$2"; fi
 }
 for f in vmware_vga.c vmware_passthrough_opengl.inc vmware_passthrough_opengl_notify.inc \
-         vmware_passthrough_opengl_transport.h vim-vram-memory.h; do
+         vmware_passthrough_opengl_transport.h vim-vram-memory.h \
+         sb-present.h sb-present-probe.h sb_present_gl.inc; do
   place "$S/device/$f" "$D/$f"
 done
 mkdir -p "$Q/include/hw/display"

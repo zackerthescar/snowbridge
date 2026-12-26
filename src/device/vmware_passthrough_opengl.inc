@@ -804,7 +804,7 @@ out:
 }
 static DisplaySurface *vmsvga_boot_framebuffer(struct vmsvga_state_s *s)
 {
-    DisplaySurface *surface = qemu_console_surface(s->vga.con);
+    DisplaySurface *surface = vmsvga_surface(s);
     return s->enable && s->config && s->legacy_event_scanout && s->mode_switch_pending && s->mode_switch_image &&
            surface && surface_is_allocated(surface) && surface_bits_per_pixel(surface) == 32 &&
            surface_width(surface) == s->new_width && surface_height(surface) == s->new_height ? surface : NULL;

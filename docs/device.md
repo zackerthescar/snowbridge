@@ -175,3 +175,34 @@ polling had cost -4 % at 1440p; budget 200 us was worse (-4 % at 1024), 4000 equ
 `tests/device/panic-rate.py 40` on the final build (kext 1.2.8, async device, SMP=2, `slto_us=750000`, otherwise idle host):
 40/40 boots reached ssh with uptime >= 150 s, no panic, no new panic report. That bounds the boot panic rate below about
 7 % (95 % confidence); it does not show zero. Results: `guest/work/panic-rate/results.tsv`. Boot only, no GL load.
+
+## Zero-copy presentation consumer (gl-present=on, default off; ABI in DESIGN.md / src/device/sb-present.h)
+`src/device/sb_present_gl.inc`: executor frames (dma-buf) -> GL scanout on GL displays; on others (VNC, none) the newest
+frame is read back only when a client asks. Back to the 2D console on stopped(), reset / SVGA disable, or guest writes to
+the framebuffer after 1 s without frames. QEMU has no 2D surface during a GL scanout (the device keeps its own pointer);
+QMP screendump therefore fails under gtk/egl-headless, as with virtio-gpu-gl.
+Tested with the stand-alone producer `tests/device/present-producer.c` (NVIDIA block-linear dma-bufs, no guest):
+* headless: `-display none` readback; egl-headless + VNC; GTK in nested headless weston: upright, no fallbacks.
+* real GNOME/Wayland desktop (`tests/device/desktop-window-test.py`): 56 and 57 frames/s of a 60 Hz producer, compositor
+  frame callbacks p50 17 ms / p99 25 ms, window follows a mode switch; one run had 11 gaps > 50 ms in the 20 s after
+  the switch, the other none. No new Xid.
+* X11 (`GDK_BACKEND=x11`): `-display gtk,gl=on` aborts in QEMU's gtk-egl.c (eglCreateWindowSurface) with stock
+  `-vga std` too: a QEMU/NVIDIA limitation on this host, independent of this device.
+* Not tested: HiDPI (GDK_SCALE has no effect on Wayland; monitors are scale 1), minimise/restore and moving monitors
+  (needs input or the user), presentation timestamps (GTK requests none), real guest frames, the framebuffer-write fallback.
+
+### Upstream issue: QEMU `-display gtk,gl=on` aborts on X11 with NVIDIA
+Seen with QEMU 11.1.2, NVIDIA 620.85, GNOME (Xwayland), no SnowBridge device involved. Minimal repro:
+```
+GDK_BACKEND=x11 qemu-system-x86_64 -S -nodefaults -m 64 -vga std -display gtk,gl=on
+  -> qemu: egl: eglCreateWindowSurface failed
+  -> ui/gtk-egl.c:63: gd_egl_init: Assertion `vc->gfx.esurface' failed.   (abort, core)
+```
+Wayland (`GtkGLArea` path) works. Not analysed further (likely the X visual of the GTK drawing area does not match the
+EGL config). `guest/mac/launch.sh` therefore never selects `gl=on` outside a Wayland session (only relevant with
+`SB_GL_PRESENT=1`). `sdl,gl=on` is untested: QEMU is built without SDL here.
+
+### Swap interval: what the guest side offers today
+The framebuffer kext has a virtual 60 Hz VBL (`FB/VMsvga2VBL.inc`), a free-running guest timer consumed by
+IOGraphics/WindowServer; it is not tied to host presentation. The accelerator's `set_swap_interval` is a no-op and
+`set_surface_vsync_options` returns unsupported; the host CGL drops `kCGLCPSwapInterval`. Nothing blocks a swap.

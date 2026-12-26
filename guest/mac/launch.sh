@@ -20,6 +20,19 @@ fi
 export OSNAME DISK SNOWBRIDGE_STATE=$STATE SNOWBRIDGE_CACHE=${XDG_CACHE_HOME:-$HOME/.cache}/snowbridge
 # zoom-to-fit=off: open the window at the guest's size (QEMU otherwise scales into its initial 640x480 window because
 # this device accepts window-size hints); View > Zoom To Fit turns scaling back on.
+# SB_GL_PRESENT=1 (experimental): zero-copy presentation of the guest's GPU frames.  GL scanout needs a Wayland window:
+# QEMU's gtk,gl=on aborts on X11 with NVIDIA (docs/device.md), so there the frames are read back into a plain window.
+if [ "${SB_GL_PRESENT:-0}" = 1 ]; then
+  export EXTRA="${EXTRA:-} -global vmware-svga.gl-present=on"
+  if [ -z "${DISPLAY_OPT:-}" ]; then
+    if [ -n "${WAYLAND_DISPLAY:-}" ] && [[ ${GDK_BACKEND:-wayland} == wayland* ]]; then
+      DISPLAY_OPT=gtk,gl=on,zoom-to-fit=off
+      echo "SnowBridge: gl-present: Wayland window with GL scanout." >&2
+    else
+      echo "SnowBridge: gl-present: not a Wayland session: no GL window (QEMU gtk,gl=on aborts on X11); reading frames back." >&2
+    fi
+  fi
+fi
 export DISPLAY_OPT=${DISPLAY_OPT:-gtk,zoom-to-fit=off}
 if [ "$DISPLAY_OPT" = none ]; then export VNC=${VNC-unix}; else export VNC=${VNC-}; fi
 echo "SnowBridge: $OSNAME, disk $DISK; ssh: port ${SSH_PORT:-$([ "$OSNAME" = sl ] && echo 2222 || echo 2223)} on 127.0.0.1." >&2

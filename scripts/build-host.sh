@@ -100,5 +100,7 @@ for f in cf iosurface iosurface_consts cgl_egl cgl_iosurface pixelstore ycbcr po
   cc "${CFLAGS[@]}" "${DEFS[@]}" -DGL_GLEXT_PROTOTYPES=1 -DSB_COMPAT_INTERNAL=1 -I"$COMPAT" -I"$COMPAT/include" -I"$OUT/gen" -c "$COMPAT/$f.c" -o "$OUT/obj/$f.o"
 done
 cc "${CFLAGS[@]}" -I"$COMPAT" -c "$OUT/gen/glproc-table.c" -o "$OUT/obj/glproc-table.o"
-cc -shared "${CFLAGS[@]}" ${SB_LDEXTRA:-} -o "$OUT/libsnowbridge-host.so" "$OUT"/obj/*.o ${SB_EXTRA_OBJ:-} "${LIBS[@]}"
+# link aside and rename: a QEMU that dlopens during a rebuild must get the old library or the new one, never a partial file
+cc -shared "${CFLAGS[@]}" ${SB_LDEXTRA:-} -o "$OUT/libsnowbridge-host.so.new" "$OUT"/obj/*.o ${SB_EXTRA_OBJ:-} "${LIBS[@]}"
+mv "$OUT/libsnowbridge-host.so.new" "$OUT/libsnowbridge-host.so"
 echo "built $OUT/libsnowbridge-host.so"

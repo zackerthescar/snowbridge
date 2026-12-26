@@ -70,3 +70,55 @@ B. Presenter: port the structure of direct-display-sender-host.c (3 slots, worke
    Mirror into guest VRAM coalesced and off the presentation path.
 C. Guest: AccelCaps 15 + VIMDirectGLGPUPresentation on 10.4-10.8, 5 on 10.9+ (VIM's values), once B works. CPU-primary stays as a fallback knob.
 D. Metric: frames that reach the scanout, and swap-to-scanout latency (tests/guest-gl presentation meter). Rendered fps alone is not a result.
+
+### Frame hand-off ABI (agreed device <-> executor; source of truth: src/device/sb-present.h)
+Optional symbols of libsnowbridge-host.so, used with `-device vmware-svga,gl-present=on`.
+```c
+#define SB_PRESENT_MAX_PLANES 4
+struct SBFrame {                 /* valid only during present(); the consumer dups the fds it keeps */
+    uint32_t struct_size;
+    uint32_t y0_top;             /* 1: the first row of the buffer is the top of the screen */
+    uint64_t buffer_id;          /* same id => same storage and layout (import once); never reused */
+    uint64_t serial;             /* this publication, for SBPresentRelease / SBPresentRead */
+    uint32_t width, height;
+    uint32_t fourcc;             /* DRM_FORMAT_* */
+    uint32_t num_planes;
+    uint64_t modifier;
+    int fd[SB_PRESENT_MAX_PLANES];
+    uint32_t offset[SB_PRESENT_MAX_PLANES], stride[SB_PRESENT_MAX_PLANES];
+    uint64_t guest_offset;       /* where this image lives in the guest framebuffer */
+    uint32_t guest_pitch;
+};
+struct SBPresentConsumer {
+    uint32_t struct_size;
+    void *opaque;
+    /* executor thread, only after the GPU finished the frame.  Must not block. */
+    void (*present)(void *opaque, const struct SBFrame *frame);
+    /* guest presentation is gone (service closed, context lost): back to the 2D console */
+    void (*stopped)(void *opaque);
+};
+/* 0, or an errno value if this GPU/driver cannot export.  NULL unregisters; no callback runs after it returns. */
+typedef int (*SBPresentRegisterFn)(const struct SBPresentConsumer *consumer);
+/* The consumer no longer reads that publication's storage.  It holds at most two (shown and newest). */
+typedef void (*SBPresentReleaseFn)(uint64_t serial);
+/* BGRA, top row first, into dst; done() runs on the executor thread.  For displays without GL. */
+typedef int (*SBPresentReadFn)(uint64_t serial, void *dst, uint32_t dst_pitch,
+                               void (*done)(void *opaque, int ok), void *opaque);
+/* Keep copying presented frames into the guest framebuffer (coalesced, off the presentation path).  Default: off while
+ * a consumer is registered. */
+typedef void (*SBPresentSetMirrorFn)(int on);
+```
+Rules: callbacks never block and call back only Release. 3 slots; the consumer holds at most 2 (shown + newest) and
+releases the previous one after switching. Executor: slot textures are 2D EGLImages exported once per buffer_id (cached
+fds), present() only after its own fence wait, blit-flipped so y0_top=1, BGRA8; it coalesces when both held. If the
+display's EGL cannot import the modifier (NVIDIA block-linear outside NVIDIA EGL) the device uses SBPresentRead.
+The guest VRAM mirror is off while a consumer is registered (SBPresentSetMirror).
+
+### Acceptance targets for the presentation redesign (tests/guest-gl/present.py; baseline in docs/apps.md)
+| case | baseline | target |
+|---|---|---|
+| framemark full screen 2560x1440, displayed fps | ~30 | 60 |
+| Finder window drag 1280x800 / 2560x1440 | 22-24 / ~4 | 60 / 60 (>= 45 acceptable) |
+| swap-to-scanout p50 at 1440p | 26-28 ms | <= 17 ms |
+| CPU copies per presented frame (iosurface/alias counters) | >= 1 full window | 0 |
+| vsync=1 | does not throttle | guest swaps paced to VBL |
