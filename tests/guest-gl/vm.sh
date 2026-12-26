@@ -50,6 +50,6 @@ run)
       -device usb-ehci,id=ehci,addr=0x2 -device usb-kbd,bus=ehci.0 -device usb-tablet,bus=ehci.0 \
       -netdev user,id=n0,hostfwd=tcp:127.0.0.1:$PORT-:22 -device e1000-82545em,netdev=n0,addr=0x3 \
       -qmp unix:"$W/$OSN.qmp",server,nowait -monitor none -serial file:"$W/$OSN.serial.log" \
-      -vga none -device "$svga" -vnc unix:"$W/$OSN.vnc" -display none ;;
+      -vga none -device "$svga" -vnc unix:"$W/$OSN.vnc" -display "${DISPLAY_OPT:-none}" ;;
 *) sed -n '2,8p' "$0"; exit 2 ;;
 esac

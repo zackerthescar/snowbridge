@@ -233,3 +233,46 @@ compositor, a probe that landed in the delayed GL setup), so earlier "ui-frozen"
 QEMU sha d3f1e8bb..., executor from the working tree of 992892d (uncommitted at the time). `longwork.py sl` and `lion`:
 **28/28 pass on each**, no panic, no skip, no host Xid. Second-thread stall at most 0.04 s; UI live during CL waits up
 to 20 s (Apple menu 0.10-0.15 s); GL waits now last the requested time (one delayed command, was two).
+
+## Frames that reach the screen (tests/guest-gl/present.py)
+How measured: `framemark` draws a frame number as a bar code and reports each swap over UDP; a probe in the device
+(sb-present-probe.h, `SNOWBRIDGE_PRESENT_PROBE`) reads the codes in every rectangle published to QEMU's console surface.
+QEMU ran `-display gtk,zoom-to-fit=off` on a private headless Weston (with `-display none` nothing is published). QEMU sha
+496ee8b4..., executor from e6e8278, one VM, one run per cell, x86_64 and i386, vsync 0 and 1 (ranges cover all four).
+Not measured: what the host UI and compositor do with the surface afterwards.
+
+| framemark | displayed of rendered fps | latency ms p50 / p95 | torn / backwards |
+|---|---|---|---|
+| SL default, 1024x640 window | 58-60 of 750-848 | 16-16 / 23 | 0% / 0 |
+| SL default, 1280x800 full | 60-60 of 1082-1210 | 13-14 / 21 | 0% / 0 |
+| SL default, 2560x1440 full | 30-30 of 483-670 | 26-28 / 36 | 0% / 0 |
+| SL GPU_PRESENT=1, 1024x640 window | 59-59 of 775-866 | 16-16 / 23 | 0% / 0 |
+| SL GPU_PRESENT=1, 1280x800 full | 60-60 of 1078-1209 | 14-14 / 21 | 0% / 0 |
+| SL GPU_PRESENT=1, 2560x1440 full | 30-30 of 470-506 | 27-28 / 38 | 0% / 0 |
+| Lion default, 1024x640 window | 59-60 of 823-875 | 16-16 / 23 | 0% / 0 |
+| Lion default, 1280x800 full | 59-59 of 1134-1273 | 14-14 / 21 | 0% / 0 |
+| Lion default, 2560x1440 full | 30-30 of 531-581 | 28-28 / 36 | 0% / 0 |
+| Lion GPU_PRESENT=1, any | **nothing reaches the screen**: frozen boot console while the guest desktop runs | - | - |
+
+Displayed distinct pictures per second; for games the engine's timedemo average in brackets:
+
+| | SL default | SL GPU_PRESENT=1 | Lion default |
+|---|---|---|---|
+| Finder window drag, 1280x800 (60 pointer moves/s) | 22 | 22 | 24 |
+| same, 2560x1440 | 4 | 4 | 4 |
+| OpenArena 1024x640 window | 34 (34) | 34 (34) | 22 (23) |
+| OpenArena 1280x800 full | 36 (34) | 36 (34) | 36 (33) |
+| OpenArena 2560x1440 full | 26 (24) | 26 (25) | 25 (24) |
+| Xonotic 1024x640 window | 60 (281) | 60 (279) | 58 (141) |
+| Xonotic 1280x800 full | 62 (97) | 62 (96) | 60 (209) |
+| Xonotic 2560x1440 full | 34 (36) | 35 (35) | 30 (65) |
+
+* The screen gets about **60 pictures a second at 1024x640 and 1280x800, and 30 at 2560x1440**, however fast the guest
+  renders (92-96% of framemark's frames are never shown). Ordinary windows are published from QEMU's UI refresh. Why it is
+  half that rate at 1440p I did not investigate.
+* vsync=1 does not throttle the guest at all.
+* No torn or out-of-order publication was seen.
+* **Window drag at 2560x1440 is about 4 pictures a second** (8 publications/s) against about 22 (58) at 1280x800. The drag
+  numbers come from a 64x36-pixel hash of the screen and can miss small changes; the publication rate does not.
+* Full-screen Xonotic at 1280x800 on SL publishes faster than 60/s (presumably through the executor's dirty callback rather than the refresh timer; not traced).
+* GPU_PRESENT=1 makes no measurable difference on SL and does not work on Lion (as oc_config.py already notes).
