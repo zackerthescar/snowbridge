@@ -131,7 +131,7 @@ and i386 on both; Chess renders on both; screen saver Arabesque (Quartz Composer
 the saver switch did not take effect, the shot still showed Arabesque); clean shutdown. Evidence:
 `guest/work/ocl-default/`. The SL disk holds one panic report dated Dec 12 (predates SnowBridge; same
 "Spinlock acquisition timed out" class, without any `slto_us`), none new.
-SL panic-rate measurement with `slto_us=750000`: pending (waits for an idle host).
+SL panic-rate measurement with `slto_us=750000`: see "40-boot run" below.
 
 ## Zeroing accelerator kext + GL lock patch (2026-12-25)
 Repro (`tests/device/kext-smoke.py sl|lion vim|<dir>`): Chess, `kill -9`, then `tests/guest-gl/nodraw.py` (presents without
@@ -170,3 +170,8 @@ kexts that do not poll wait with the BQL released). Caps: 256 MB staged, 64 stre
 void op, destroy / exit / kill -9 / reboot) VM stays live, no panic. A/B before (1.2.7) vs budget 2000, 3 rounds:
 latency median 23 us both; OpenArena 1024x640 35.3 -> 34.8 fps (-1.4 %), 2560x1440 26.7 -> 26.5 (-0.8 %). Sleep-only
 polling had cost -4 % at 1440p; budget 200 us was worse (-4 % at 1024), 4000 equal to 2000.
+
+## 40-boot run (2026-12-25)
+`tests/device/panic-rate.py 40` on the final build (kext 1.2.8, async device, SMP=2, `slto_us=750000`, otherwise idle host):
+40/40 boots reached ssh with uptime >= 150 s, no panic, no new panic report. That bounds the boot panic rate below about
+7 % (95 % confidence); it does not show zero. Results: `guest/work/panic-rate/results.tsv`. Boot only, no GL load.
