@@ -1,3 +1,4 @@
+#include <unistd.h>
 /* SnowBridge compat: the CGL subset the VIM executor uses, implemented on EGL.
  *
  *  - One process-wide EGLDisplay on a selected EGL device (EGL_EXT_platform_device), surfaceless contexts
@@ -313,6 +314,13 @@ CGLError CGLQueryRendererInfo(GLuint mask, CGLRendererInfoObj *info, GLint *n)
     r->renderer = sb_egl_renderer_id(); r->accelerated = !sb_egl_device_is_software();
     r->vram_mb = vram_megabytes();
     if (r->vram_mb < 0) r->vram_mb = p->vram_mb;
+    /* Integrated GPUs without a carve-out (Intel i915/xe) have no VRAM figure to report, and 10.12's WindowServer turns
+     * acceleration off when this query fails.  Report shared system memory the way Apple's Intel drivers did: at most 1536 MB. */
+    if (r->vram_mb < 0 && r->accelerated) {
+        long long mb = (long long)sysconf(_SC_PHYS_PAGES) * sysconf(_SC_PAGESIZE) / (4 << 20);
+        r->vram_mb = mb > 1536 ? 1536 : (int)mb;
+        fprintf(stderr, "snowbridge-gl: no dedicated VRAM reported; telling the guest %d MB of shared memory\n", r->vram_mb);
+    }
     /* 10.6's GLCompositor converts MB to a 32-bit byte count: never report 2048 MB or more to the guest. */
     int cap = 2047; const char *e = getenv("SNOWBRIDGE_GL_MAX_VRAM_MB");
     if (e && atoi(e) > 0) cap = atoi(e);
