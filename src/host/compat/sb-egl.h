@@ -58,6 +58,7 @@ void sb_pixelstore_group_released(struct sb_group *g);  /* pixelstore.c */
 void sb_texattr_forget(GLuint tex);                      /* pixelstore.c: glDeleteTextures hook */
 /* IOSurface hooks (cgl_iosurface.c) */
 void sb_iosurface_group_released(struct sb_group *g);
+void sb_iosurface_group_closing(struct sb_group *g);     /* before the last context is destroyed */
 void sb_iosurface_context_current(struct sb_ctx *c);     /* after eglMakeCurrent: apply deferred uploads */
 /* glproc.c */
 void sb_glproc_init(void);

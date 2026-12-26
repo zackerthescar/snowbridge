@@ -139,18 +139,33 @@ static int with_group_context(struct sb_group *g, int (*fn)(void *), void *arg)
     return rc;
 }
 
-struct op { struct SBSurfaceBinding *b; int what; unsigned char *tmp; int changed; };
+/* Serialises every walk/unlink/free of binding lists across streams (guest processes run on different threads). Recursive. */
+static pthread_mutex_t g_bl = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+static unsigned g_dirty_gen = 1;     /* bumped whenever a binding turns dirty or is pulled */
+static int g_ndirty;                /* bindings with dirty==1 (GPU-rendered, not yet pulled) */
+struct op { struct SBSurfaceBinding *b; int what; unsigned char *tmp; int changed; struct SBSurfaceBinding *src; };
 #include <time.h>
 static double sb_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec * 1e-6; }
 /* cumulative cost of GPU->memory pulls, for tests/host-gl/bench.c */
-static double g_pull_ms, g_pull_download_ms, g_pull_gl_ms; static unsigned long g_pulls, g_pull_bytes, g_refreshes, g_refresh_bytes; static double g_refresh_ms;
+static double g_pull_ms, g_pull_download_ms, g_pull_gl_ms; static unsigned long g_pulls, g_pull_bytes, g_refreshes, g_refresh_bytes, g_copies, g_rects, g_rect_bytes; static double g_rect_ms; static double g_refresh_ms;
 void SBIOSurfaceStatsString(char *buf, size_t n)
-{ snprintf(buf, n, "iosurface: pulls=%lu (%.1f ms, %.1f MB) refreshes=%lu (%.1f ms, %.1f MB)", g_pulls, g_pull_download_ms, g_pull_bytes / 1e6, g_refreshes, g_refresh_ms, g_refresh_bytes / 1e6); }
+{ snprintf(buf, n, "iosurface: pulls=%lu (%.1f ms, %.1f MB) refreshes=%lu (%.1f ms, %.1f MB) gpu-copies=%lu rects=%lu (%.1f ms, %.1f MB)", g_pulls, g_pull_download_ms, g_pull_bytes / 1e6, g_refreshes, g_refresh_ms, g_refresh_bytes / 1e6, g_copies, g_rects, g_rect_ms, g_rect_bytes / 1e6); }
 void SBIOSurfaceStats(double *pull_ms, double *download_ms, unsigned long *pulls, unsigned long *bytes)
 { *pull_ms = g_pull_gl_ms; *download_ms = g_pull_download_ms; *pulls = g_pulls; *bytes = g_pull_bytes; }
 static double nz_pct(const void *p, size_t n)
 { const unsigned char *c = p; size_t nz = 0, tot = 0; for (size_t i = 0; i < n; i += (n > 4096 ? 61 : 1)) { ++tot; nz += c[i] != 0; } return tot ? 100.0 * nz / tot : 0; }
-enum { OP_REFRESH = 1, OP_PULL = 2 };
+enum { OP_REFRESH = 1, OP_PULL = 2, OP_COPY = 3 };
+/* Textures of one surface in one share group are kept coherent with GPU copies; memory is then only brought up to date when it is
+ * read (mem_seq < seq says it is behind the writer's texture).  SNOWBRIDGE_GL_GPU_COPY=0 restores the copies through memory. */
+static int gpu_copy_on(void)
+{
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("SNOWBRIDGE_GL_GPU_COPY"); v = !(e && !strcmp(e, "0")) && sb_probe_has_extension("GL_ARB_copy_image"); }
+    return v;
+}
+static int same_storage(const struct SBSurfaceBinding *a, const struct SBSurfaceBinding *b)
+{ return a->group == b->group && a->width == b->width && a->height == b->height && a->internal == b->internal && a->format == b->format &&
+         a->type == b->type && !a->ycbcr && !b->ycbcr; }
 static int op_run(void *p)
 {
     struct op *o = p; struct SBSurfaceBinding *b = o->b; struct __IOSurface *s = b->surface;
@@ -162,6 +177,15 @@ static int op_run(void *p)
         double rt0 = sb_now(); g_refreshes++; g_refresh_bytes += s->bpr * s->height;
         if (sb_debug_enabled()) SB_LOG("IOSurface %u: REFRESH tex %u from memory nz=%.1f%%\n", s->id, b->texture, nz_pct(s->base, s->bpr * s->height));
         rc = upload_locked(b, 0); g_refresh_ms += sb_now() - rt0;
+    } else if (o->what == OP_COPY) {                     /* writer's texture -> this texture, entirely on the GPU */
+        sb_group_wait_handoff(b->group); ++g_copies;
+        glCopyImageSubData(o->src->texture, GL_TEXTURE_RECTANGLE, 0, 0, 0, 0, b->texture, GL_TEXTURE_RECTANGLE, 0, 0, 0, 0, b->width, b->height, 1);
+        rc = glGetError() ? -1 : 0;
+    } else if (b->dirty && b->row_ok && gpu_copy_on()) { /* known to be rendered: read straight into the surface, nothing to compare */
+        sb_group_wait_handoff(b->group);
+        double t0 = sb_now();
+        rc = download(b, s->base); o->changed = 1;
+        g_pull_gl_ms += sb_now() - t0; g_pull_download_ms += sb_now() - t0; ++g_pulls; g_pull_bytes += s->bpr * s->height;
     } else {
         sb_group_wait_handoff(b->group);                 /* other contexts' completed-and-flushed rendering must be visible */
         size_t bytes = s->bpr * s->height;
@@ -185,8 +209,40 @@ static int op_run(void *p)
     pix_restore(&st);
     return rc;
 }
-static int refresh_binding(struct SBSurfaceBinding *b)    /* memory -> texture */
+/* Make b equal to the writer's texture without touching memory.  0 = done, -1 = not possible (use memory). */
+static int copy_from_writer(struct SBSurfaceBinding *b)
 {
+    struct __IOSurface *s = b->surface; struct SBSurfaceBinding *w = s->gpu_writer;
+    if (!w || w == b || !gpu_copy_on() || !same_storage(w, b) || (!w->dirty && w->seen_seq < s->seq)) return -1;
+    struct op o = { b, OP_COPY, NULL, 0, w };
+    if (with_group_context(b->group, op_run, &o)) return -1;
+    pthread_mutex_lock(&s->mutex);
+    if (w->dirty) { ++s->seq; w->seen_seq = s->seq; }              /* new content, not in memory yet: mem_seq stays behind */
+    b->seen_seq = s->seq;
+    pthread_mutex_unlock(&s->mutex);
+    if (w->dirty) { w->dirty = 0; __atomic_sub_fetch(&g_ndirty, 1, __ATOMIC_RELAXED); __atomic_add_fetch(&g_dirty_gen, 1, __ATOMIC_RELAXED); }
+    return 0;
+}
+static int refresh_binding(struct SBSurfaceBinding *b)    /* newest contents -> texture */
+{
+    struct __IOSurface *s = b->surface;
+    if (s->mem_seq < s->seq) {                                       /* memory is behind the writer's texture */
+        if (s->gpu_writer == b) { b->seen_seq = s->seq; return 0; }
+        if (!copy_from_writer(b)) return 0;
+        if (sb_iosurface_before_lock(s)) return -1;
+    }
+    if (gpu_copy_on()) {                                             /* another texture already has this upload: copy it on the GPU */
+        int done = 0;
+        pthread_mutex_lock(&g_bl);
+        for (struct SBSurfaceBinding *q = s->bindings; q && !done; q = q->next_in_surface)
+            if (q != b && !q->dirty && q->seen_seq >= s->seq && same_storage(q, b)) {
+                struct op c = { b, OP_COPY, NULL, 0, q };
+                if (with_group_context(b->group, op_run, &c)) break;
+                b->seen_seq = s->seq; done = 1;
+            }
+        pthread_mutex_unlock(&g_bl);
+        if (done) return 0;
+    }
     struct op o = { b, OP_REFRESH, NULL, 0 };
     int rc = with_group_context(b->group, op_run, &o);
     if (!rc) b->seen_seq = b->surface->seq;
@@ -199,10 +255,6 @@ static struct SBSurfaceBinding *find_binding(struct sb_group *g, GLuint tex)
     for (struct SBSurfaceBinding *b = g->bindings; b; b = b->next_in_group) if (b->texture == tex) return b;
     return NULL;
 }
-/* Serialises every walk/unlink/free of binding lists across streams (guest processes run on different threads). Recursive. */
-static pthread_mutex_t g_bl = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
-static unsigned g_dirty_gen = 1;     /* bumped whenever a binding turns dirty or is pulled */
-static int g_ndirty;                /* bindings with dirty==1 (GPU-rendered, not yet pulled) */
 static int g_nbind;                 /* live bindings in the whole process: lets draw hooks return at once when no IOSurface texture exists */
 static void unlink_binding(struct SBSurfaceBinding *b)     /* group->lock held */
 {
@@ -230,6 +282,14 @@ void sb_iosurface_group_released(struct sb_group *g)
     while (g->bindings) { struct SBSurfaceBinding *b = g->bindings; unlink_binding(b); CFRelease(b->surface); free(b); }
     pthread_mutex_unlock(&g_bl);
 }
+/* The last context of a group is about to go, and its textures with it: rendering that exists only there must reach memory. */
+void sb_iosurface_group_closing(struct sb_group *g)
+{
+    pthread_mutex_lock(&g_bl);
+    for (struct SBSurfaceBinding *b = g->bindings; b; b = b->next_in_group)
+        if (b->surface->gpu_writer == b) sb_iosurface_before_lock(b->surface);
+    pthread_mutex_unlock(&g_bl);
+}
 void sb_iosurface_destroying(struct __IOSurface *s) { (void)s; /* bindings retain the surface: none can exist here */ }
 
 /* seq/mem_seq after the writer's texture was found to differ from memory */
@@ -249,15 +309,52 @@ int sb_iosurface_before_lock(struct __IOSurface *s)
      * newer: memory is already current.  Skipping saves a full GPU->CPU read per CPU lock (~1.2 ms for a 1024x640 window).
      * SNOWBRIDGE_PULL_ALWAYS=1 restores the old always-pull behaviour (A/B, or if an unhooked write path is suspected). */
     static int always = -1; if (always < 0) { const char *nn = getenv("SNOWBRIDGE_NO_NOTE"); always = getenv("SNOWBRIDGE_PULL_ALWAYS") != NULL || (nn && !strcmp(nn, "aw")); }
-    if (!always && !w->dirty && w->seen_seq >= s->seq && w->pulled_once) return 0;
+    if (!always && !w->dirty && w->seen_seq >= s->seq && w->pulled_once && s->mem_seq >= s->seq) return 0;   /* mem_seq: a GPU copy may have left memory behind */
     struct op o = { w, OP_PULL, NULL, 0 };
     int rc = with_group_context(w->group, op_run, &o);
     SB_LOG("IOSurface %u: pull rc=%d changed=%d\n", s->id, rc, o.changed);
     if (rc) { SB_LOG("IOSurface %u: pulling GPU data failed\n", s->id); return -1; }
-    if (o.changed) { mark_changed(s); w->seen_seq = s->seq; }
+    if (o.changed && (w->dirty || s->mem_seq >= s->seq)) { mark_changed(s); w->seen_seq = s->seq; }
+    else { pthread_mutex_lock(&s->mutex); s->mem_seq = s->seq; pthread_mutex_unlock(&s->mutex); }   /* only memory was behind */
     w->pulled_once = 1;
     if (w->dirty) { w->dirty = 0; __atomic_sub_fetch(&g_ndirty, 1, __ATOMIC_RELAXED); __atomic_add_fetch(&g_dirty_gen, 1, __ATOMIC_RELAXED); }
     return 0;
+}
+typedef void (*sb_subimage_fn)(GLuint, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei, GLenum, GLenum, GLsizei, void *);
+struct rect_read { struct SBSurfaceBinding *b; sb_subimage_fn fn; int x, y, w, h; unsigned char *dst; size_t bytes; };
+static int rect_run(void *p)
+{
+    struct rect_read *r = p; struct pixstate st; pix_save(&st, 1);
+    while (glGetError()) {}
+    sb_group_wait_handoff(r->b->group);
+    r->fn(r->b->texture, 0, r->x, r->y, 0, r->w, r->h, 1, r->b->format, r->b->type, (GLsizei)r->bytes, r->dst);
+    int rc = glGetError() ? -1 : 0;
+    pix_restore(&st); return rc;
+}
+const void *sb_iosurface_read_rect(struct __IOSurface *s, int x, int y, int w, int h)
+{
+    static sb_subimage_fn fn; static int state = -1;
+    static __thread unsigned char *buf; static __thread size_t cap;
+    if (state < 0) {
+        const char *e = getenv("SNOWBRIDGE_GL_RECT_READ");
+        if (gpu_copy_on() && !(e && !strcmp(e, "0")) && sb_probe_has_extension("GL_ARB_get_texture_sub_image"))
+            fn = (sb_subimage_fn)eglGetProcAddress("glGetTextureSubImage");
+        state = fn != NULL;
+    }
+    if (!state || x < 0 || y < 0 || w <= 0 || h <= 0) return NULL;
+    const void *out = NULL;
+    pthread_mutex_lock(&g_bl);
+    struct SBSurfaceBinding *b = s->gpu_writer;
+    if (b && !b->ycbcr && (b->dirty || s->mem_seq < s->seq) && (b->dirty || b->seen_seq >= s->seq) &&
+        x + w <= b->width && y + h <= b->height && (size_t)w * h < (size_t)b->width * b->height) {
+        size_t need = (size_t)w * h * b->bpp;
+        if (need > cap) { free(buf); buf = malloc(need); cap = buf ? need : 0; }
+        struct rect_read r = { b, fn, x, y, w, h, buf, need };
+        double t0 = sb_now();
+        if (buf && !with_group_context(b->group, rect_run, &r)) { out = buf; ++g_rects; g_rect_bytes += need; g_rect_ms += sb_now() - t0; }
+    }
+    pthread_mutex_unlock(&g_bl);
+    return out;
 }
 void sb_iosurface_after_unlock(struct __IOSurface *s, int wrote)
 {
@@ -284,6 +381,8 @@ void sb_iosurface_context_current(struct sb_ctx *c)
     pthread_mutex_unlock(&g_bl);
 }
 
+static void detach_binding(struct SBSurfaceBinding *b);
+static void refresh_if_stale(struct SBSurfaceBinding *b);
 /* ---- CGLTexImageIOSurface2D ---- */
 CGLError CGLTexImageIOSurface2D(CGLContextObj ctx, GLenum target, GLenum internal, GLsizei width, GLsizei height,
     GLenum format, GLenum type, IOSurfaceRef surface, GLuint plane)
@@ -296,6 +395,9 @@ CGLError CGLTexImageIOSurface2D(CGLContextObj ctx, GLenum target, GLenum interna
     if (!bpp || bpp != surface->bpe || (size_t)width > surface->bpr / bpp || (size_t)height > surface->height) return kCGLBadValue;
     GLint tex = 0; glGetIntegerv(GL_TEXTURE_BINDING_RECTANGLE, &tex);
     if (!tex) return kCGLBadValue;
+    /* The compositor renders through GL_RGBA8 and samples through unsized GL_RGBA: the same 8-bit storage.  Name it once, so that
+     * the two textures can be copied on the GPU. */
+    if (gpu_copy_on() && internal == GL_RGBA && format == GL_BGRA && (type == GL_UNSIGNED_INT_8_8_8_8_REV || type == GL_UNSIGNED_BYTE)) internal = GL_RGBA8;
     /* Re-importing the same surface into the same texture with the same layout is an alias no-op on Apple (one memory).  Here it
      * must not redefine the storage: FBOs in other contexts keep rendering into the texture, and a redefinition from (possibly
      * stale) memory would discard GPU-rendered content and detach the writer.  Keep the binding (and its writer state). */
@@ -305,10 +407,27 @@ CGLError CGLTexImageIOSurface2D(CGLContextObj ctx, GLenum target, GLenum interna
         int keep = same && same->surface == (struct __IOSurface *)surface && same->internal == (GLenum)internal && same->format == format &&
                    same->type == type && same->width == width && same->height == height && !same->ycbcr == !ycbcr;
         pthread_mutex_unlock(&g->lock);
-        if (keep) { SB_LOG("CGLTexImageIOSurface2D tex=%d surf=%u: identical re-import, keeping storage\n", tex, surface->id); return kCGLNoError; }
+        if (keep) { SB_LOG("CGLTexImageIOSurface2D tex=%d surf=%u: identical re-import, keeping storage\n", tex, surface->id);
+            pthread_mutex_lock(&g_bl); if (surface->gpu_writer != same) refresh_if_stale(same); pthread_mutex_unlock(&g_bl);   /* an import shows the surface as it is now */
+            return kCGLNoError; }
+    }
+    /* The texture may hold the only copy of ANOTHER surface's rendering: save that before its storage is redefined. */
+    {
+        pthread_mutex_lock(&g_bl);
+        pthread_mutex_lock(&g->lock); struct SBSurfaceBinding *was = find_binding(g, (GLuint)tex); pthread_mutex_unlock(&g->lock);
+        if (was) detach_binding(was);
+        pthread_mutex_unlock(&g_bl);
     }
     /* Surface contents must be current in memory before they are copied into the new storage. */
-    if (sb_iosurface_before_lock(surface)) return kCGLBadValue;
+    int from_gpu = 0;
+    if (gpu_copy_on() && !ycbcr) {
+        struct SBSurfaceBinding probe = { .group = g, .width = width, .height = height, .internal = internal, .format = format, .type = type };
+        pthread_mutex_lock(&g_bl);
+        struct SBSurfaceBinding *w = surface->gpu_writer;
+        from_gpu = w && w->texture != (GLuint)tex && same_storage(w, &probe) && (w->dirty || w->seen_seq >= surface->seq);
+        pthread_mutex_unlock(&g_bl);
+    }
+    if (!from_gpu && sb_iosurface_before_lock(surface)) return kCGLBadValue;
     struct SBSurfaceBinding *b = calloc(1, sizeof(*b)); if (!b) return kCGLBadAlloc;
     b->group = g; b->surface = (struct __IOSurface *)CFRetain(surface); b->texture = (GLuint)tex;
     b->internal = internal; b->format = format; b->type = type; b->width = width; b->height = height;
@@ -318,7 +437,12 @@ CGLError CGLTexImageIOSurface2D(CGLContextObj ctx, GLenum target, GLenum interna
     pthread_mutex_unlock(&surface->mutex);
     struct pixstate st; pix_save(&st, 1);
     GLenum prior = glGetError();
-    int rc = upload_locked(b, 1);
+    int rc;
+    if (from_gpu) {
+        glTexImage2D(GL_TEXTURE_RECTANGLE, 0, (GLint)internal, width, height, 0, format, type, NULL);
+        rc = glGetError() ? -1 : 0;
+        if (!rc && copy_from_writer(b)) { from_gpu = 0; rc = sb_iosurface_before_lock(surface); b->seen_seq = surface->seq; if (!rc) { glBindTexture(GL_TEXTURE_RECTANGLE, (GLuint)tex); rc = upload_locked(b, 1); } }
+    } else rc = upload_locked(b, 1);
     GLenum err = glGetError();
     pix_restore(&st);
     if (prior) { /* keep the application's earlier error visible */ }
@@ -352,9 +476,10 @@ static void refresh_if_stale(struct SBSurfaceBinding *b)
     struct __IOSurface *s = b->surface;
     /* A reader re-binding a texture of a surface another texture (maybe in another context) rendered into must see that
      * rendering: pull the dirty writer first (this bumps s->seq), then compare. */
-    if (s->gpu_writer && s->gpu_writer != b && s->gpu_writer->dirty) sb_iosurface_before_lock(s);
+    if (s->gpu_writer && s->gpu_writer != b && s->gpu_writer->dirty && copy_from_writer(b)) sb_iosurface_before_lock(s);
     if (b->seen_seq >= s->seq) return;
-    if (s->gpu_writer && s->gpu_writer != b) sb_iosurface_before_lock(s);   /* writer's newer data -> memory */
+    if (s->gpu_writer && s->gpu_writer != b && copy_from_writer(b)) sb_iosurface_before_lock(s);   /* writer's newer data -> memory */
+    if (b->seen_seq >= s->seq) return;
     GLint save = 0; glGetIntegerv(GL_TEXTURE_BINDING_RECTANGLE, &save);
     refresh_binding(b);
     glBindTexture(GL_TEXTURE_RECTANGLE, (GLuint)save);
@@ -369,7 +494,8 @@ static void mark_writer(struct SBSurfaceBinding *b)
     SB_LOG("IOSurface %u: texture %u is now the GPU writer\n", s->id, b->texture);
     struct SBSurfaceBinding *old;
     pthread_mutex_lock(&s->mutex); old = s->gpu_writer; pthread_mutex_unlock(&s->mutex);
-    if (old && old != b) sb_iosurface_before_lock(s);       /* pull the previous writer before a new one takes over */
+    /* bring the new writer up to date from the previous one before it takes over (through memory if the GPU cannot) */
+    if (old && old != b && copy_from_writer(b)) sb_iosurface_before_lock(s);
     pthread_mutex_lock(&s->mutex); s->gpu_writer = b; pthread_mutex_unlock(&s->mutex);
 }
 static struct SBSurfaceBinding *bound_rect_binding(void)
@@ -382,7 +508,14 @@ static struct SBSurfaceBinding *bound_rect_binding(void)
  * the surface's memory is what every later CPU lock / re-import / other texture sees.  Pull it into memory first. */
 static void detach_binding(struct SBSurfaceBinding *b)
 {
-    if (!coherence_off() && b->surface->gpu_writer == b) sb_iosurface_before_lock(b->surface);
+    struct __IOSurface *s = b->surface;
+    if (!coherence_off() && s->gpu_writer == b) {
+        struct SBSurfaceBinding *heir = NULL;               /* another texture that already holds the same contents keeps them alive */
+        if (gpu_copy_on() && !b->dirty) for (struct SBSurfaceBinding *o = s->bindings; o; o = o->next_in_surface)
+            if (o != b && same_storage(o, b) && o->seen_seq >= s->seq) { heir = o; break; }
+        if (heir) { pthread_mutex_lock(&s->mutex); s->gpu_writer = heir; pthread_mutex_unlock(&s->mutex); }
+        else sb_iosurface_before_lock(s);
+    }
     drop_binding(b);
 }
 void sb_hook_glBindTexture(GLenum target, GLuint texture)
@@ -408,11 +541,13 @@ void sb_hook_glTexImage2D(GLenum target, GLint level, GLint internal, GLsizei w,
 void sb_hook_glTexSubImage2D(GLenum target, GLint level, GLint x, GLint y, GLsizei w, GLsizei h,
     GLenum format, GLenum type, const void *pixels)
 {
-    if (format == 0x85B9) { sb_ycbcr_tex(1, target, level, 0, x, y, w, h, 0, type, pixels); if (target == GL_TEXTURE_RECTANGLE) mark_writer(bound_rect_binding()); return; }
+    /* Take over as the writer BEFORE uploading: that brings the texture up to date from the previous writer, which would otherwise
+     * overwrite the pixels uploaded here (tests/host-gl/coherence.c). */
+    if (target == GL_TEXTURE_RECTANGLE) mark_writer(bound_rect_binding());
+    if (format == 0x85B9) { sb_ycbcr_tex(1, target, level, 0, x, y, w, h, 0, type, pixels); return; }
     struct sb_rb rb; if (sb_rb_begin(0, format, type, &rb)) return;
     glTexSubImage2D(target, level, x, y, w, h, format, type, pixels);
     sb_rb_end(&rb);
-    if (target == GL_TEXTURE_RECTANGLE) { struct SBSurfaceBinding *bb = bound_rect_binding(); SB_LOG("TexSubImage2D rect %dx%d binding=%p\n", w, h, (void *)bb); mark_writer(bb); }
 }
 void sb_hook_glCopyTexImage2D(GLenum target, GLint level, GLenum internal, GLint x, GLint y, GLsizei w, GLsizei h, GLint border)
 {
@@ -429,8 +564,8 @@ void sb_hook_glCopyTexImage2D(GLenum target, GLint level, GLenum internal, GLint
 }
 void sb_hook_glCopyTexSubImage2D(GLenum target, GLint level, GLint xo, GLint yo, GLint x, GLint y, GLsizei w, GLsizei h)
 {
+    if (target == GL_TEXTURE_RECTANGLE) mark_writer(bound_rect_binding());       /* before the copy, as in glTexSubImage2D */
     glCopyTexSubImage2D(target, level, xo, yo, x, y, w, h);
-    if (target == GL_TEXTURE_RECTANGLE) mark_writer(bound_rect_binding());
 }
 /* Apple's GL creates the texture object when a name that was only glGenTextures'ed is attached to an FBO; desktop GL
  * (NVIDIA: strictly) raises GL_INVALID_OPERATION because a generated name is not yet an object.  Core Image attaches such names
@@ -578,10 +713,13 @@ void sb_iosurface_note_draw_after(void)
  * pulled since this thread last looked (generation counter), not on every draw. */
 static void check_sampled_readers(void)
 {
-    static __thread unsigned seen_gen;
+    static __thread unsigned seen_gen; static __thread int seen_fbo;
     unsigned dg = __atomic_load_n(&g_dirty_gen, __ATOMIC_RELAXED);
-    if (!__atomic_load_n(&g_ndirty, __ATOMIC_RELAXED) || dg == seen_gen) return;
-    seen_gen = dg;
+    CGLContextObj cur = CGLGetCurrentContext(); int fbo = cur ? SB_CTX(cur)->draw_fbo : 0;
+    /* A writer that is already dirty does not bump the generation when it is drawn into again; what has changed when its texture
+     * is sampled next is the draw target, so look again then too. */
+    if (!__atomic_load_n(&g_ndirty, __ATOMIC_RELAXED) || (dg == seen_gen && fbo == seen_fbo)) return;
+    seen_gen = dg; seen_fbo = fbo;
     GLint unit = 0; glGetIntegerv(GL_ACTIVE_TEXTURE, &unit);
     for (int u = 0; u < 4; ++u) {
         glActiveTexture(GL_TEXTURE0 + u);
@@ -591,7 +729,7 @@ static void check_sampled_readers(void)
         if (!b || b->ycbcr) continue;
         struct __IOSurface *s = b->surface;
         struct SBSurfaceBinding *w = s->gpu_writer;
-        if (w && w != b && w->dirty) { sb_iosurface_before_lock(s); }
+        if (w && w != b && w->dirty && copy_from_writer(b)) sb_iosurface_before_lock(s);
         if (b->seen_seq < s->seq && s->gpu_writer != b) refresh_if_stale(b);
     }
     glActiveTexture((GLenum)unit);

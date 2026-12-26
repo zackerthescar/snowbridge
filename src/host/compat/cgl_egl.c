@@ -360,6 +360,7 @@ static void ctx_free(struct sb_ctx *c)
     SB_LOG("ctx_free %p (egl %p, group %p refs %d)\n", (void *)c, (void *)c->egl, (void *)c->group, c->group ? c->group->refs : 0);
     __atomic_sub_fetch(&live_contexts, 1, __ATOMIC_ACQ_REL);
     EGLDisplay d = sb_egl_display();
+    if (c->group && __atomic_load_n(&c->group->refs, __ATOMIC_ACQUIRE) == 1) sb_iosurface_group_closing(c->group);
     if (c->egl != EGL_NO_CONTEXT) { bind_api(); eglDestroyContext(d, c->egl); }
     struct sb_group *g = c->group;
     if (g && __atomic_sub_fetch(&g->refs, 1, __ATOMIC_ACQ_REL) == 0) {

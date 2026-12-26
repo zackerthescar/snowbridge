@@ -23,6 +23,9 @@ struct __IOSurface {
 };
 /* Implemented in cgl_iosurface.c. Called with surface->mutex NOT held. */
 int sb_iosurface_before_lock(struct __IOSurface *s);               /* pull GPU-newer data into memory */
+/* Read one rectangle of GPU-newer contents, tightly packed, without bringing the whole surface into memory.  Returns the pixels
+ * (valid until this thread's next call), or NULL when memory is current or the driver cannot: lock the surface instead. */
+const void *sb_iosurface_read_rect(struct __IOSurface *s, int x, int y, int w, int h);
 void sb_iosurface_after_unlock(struct __IOSurface *s, int wrote);  /* push CPU-newer data to textures */
 void sb_iosurface_destroying(struct __IOSurface *s);               /* drop all bindings */
 #endif

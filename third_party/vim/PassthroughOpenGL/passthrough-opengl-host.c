@@ -927,6 +927,9 @@ static int DGPreparedNeedsStorage(unsigned op)
  * ends this stream; it must never trigger a second reply for the same read.
  * CGLIOSurface.h requires producer flush before CPU lock; never AvoidSync.
  * No public pixel-pack/transfer, framebuffer or texture state is changed. */
+#ifdef __linux__
+const void *sb_iosurface_read_rect(IOSurfaceRef s,int x,int y,int w,int h);
+#endif
 static int DGSendDrawableSurface(struct DGHostContext *c,const struct DGMessage *m,int fd)
 {
     size_t width=(size_t)m->args[0],height=(size_t)m->args[1];
@@ -949,6 +952,16 @@ static int DGSendDrawableSurface(struct DGHostContext *c,const struct DGMessage 
     if(stride<(size_t)c->drawable->width*element || allocation>DG_DISPLAY_MAX_BYTES || stride>DG_MAX_BYTES ||
        (y+height-1)*stride+(x+width)*element>allocation)return 0;
     glFlush();
+#ifdef __linux__ /* SnowBridge: fetch only the requested rectangle from the GPU, not the whole surface */
+    if(m->op==DG_READ_DRAWABLE_RECT){
+        const void *pixels=sb_iosurface_read_rect(surface,(int)x,(int)y,(int)width,(int)height);
+        if(pixels){
+            struct DGReply head={.bytes=m->bytes};
+            if(DGTransfer(fd,&head,sizeof(head),1) || DGTransfer(fd,(void *)pixels,m->bytes,1))return -1;
+            ++c->surface_read_count;return 1;
+        }
+    }
+#endif
     if(IOSurfaceLock(surface,kIOSurfaceLockReadOnly,NULL)!=kIOReturnSuccess)return 0;
     const unsigned char *base=IOSurfaceGetBaseAddress(surface);
     struct DGReply reply={.bytes=m->bytes};
