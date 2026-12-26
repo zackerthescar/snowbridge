@@ -134,6 +134,17 @@ static void t_renderbuffer_zero_init(struct W *w, uint32_t c)
     w_op(w, c, DG_OP_viewport, 0, 0, WID, HEI);
     expect_no_error(w, c, "renderbuffer zero init");
 }
+/* GL_EXT_compiled_vertex_array: Lock/Unlock are validated no-ops (client arrays are re-sent per draw) */
+static void t_compiled_vertex_array(struct W *w, uint32_t c)
+{
+    w_call(w, c, DG_ERROR, 0, 0, 0, 0);                                            /* clear */
+    w_op(w, c, DG_OP_lock_arrays_EXT, 0, 4, 0, 0); CHECK(w_call(w, c, DG_ERROR, 0, 0, 0, 0).result == 0);
+    w_op(w, c, DG_OP_unlock_arrays_EXT, 0, 0, 0, 0); CHECK(w_call(w, c, DG_ERROR, 0, 0, 0, 0).result == 0);
+    w_op(w, c, DG_OP_lock_arrays_EXT, 0, 0, 0, 0); CHECK(w_call(w, c, DG_ERROR, 0, 0, 0, 0).result == GL_INVALID_VALUE);
+    w_op(w, c, DG_OP_lock_arrays_EXT, (uint64_t)(uint32_t)-1, 3, 0, 0); CHECK(w_call(w, c, DG_ERROR, 0, 0, 0, 0).result == GL_INVALID_VALUE);
+    w_op(w, c, DG_OP_begin, GL_TRIANGLES, 0, 0, 0); w_op(w, c, DG_OP_lock_arrays_EXT, 0, 3, 0, 0); w_op(w, c, DG_OP_end, 0, 0, 0, 0);
+    CHECK(w_call(w, c, DG_ERROR, 0, 0, 0, 0).result == GL_INVALID_OPERATION);
+}
 /* Stream A paints, closes; stream B creates every kind of drawable/surface and reads BEFORE drawing: must be all zero. */
 static int img_is_zero(const uint8_t *p, size_t n) { for (size_t i = 0; i < n; ++i) if (p[i]) return 0; return 1; }
 static void t_no_stale_frames(const char *lib)
@@ -729,6 +740,7 @@ int main(int argc, char **argv)
     t_native_renderers(&w, c);
     t_texture_zero_init(&w, c);
     t_renderbuffer_zero_init(&w, c);
+    t_compiled_vertex_array(&w, c);
     t_no_stale_frames(lib);
     t_present_mirror(&w, c, lib);
     t_read_rect(&w, c);

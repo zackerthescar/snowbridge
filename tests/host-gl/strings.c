@@ -30,6 +30,7 @@ int main(int argc, char **argv)
                 CHECK(!has(s, "GL_APPLE_ycbcr_422") || w.caps & (1ull << 58));
                 CHECK(!has(s, "GL_APPLE_vertex_array_range"));
                 CHECK(!has(s, "GL_APPLE_object_purgeable"));
+                CHECK(has(s, "GL_EXT_compiled_vertex_array"));
             }
         }
         w_send(&w, DG_DESTROY, c, 0, NULL, NULL, 0, NULL);

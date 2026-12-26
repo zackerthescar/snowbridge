@@ -2310,6 +2310,20 @@ static int DGInterpretCommand(struct DGInterpreter *s,int fd,struct DGMessage *m
     struct DGHostContext *contexts=s->contexts;
     struct DGReply reply={.bytes=(m->flags&DG_INPUT_ONLY)?0:m->bytes};int error=0;
     struct DGHostContext *context=m->context && m->context<s->next ? &contexts[m->context] : NULL;
+#ifdef __linux__
+    /* GL_EXT_compiled_vertex_array: client arrays are sent with every draw (the guest never reuses them across draws as host memory), so a
+     * native Lock would let the driver cache transformed vertices of an earlier draw's temporary buffer.  Lock/Unlock are therefore validated
+     * no-ops; semantics (the app promises not to modify the arrays while locked) make that exact. */
+    if(m->op==DG_OP_lock_arrays_EXT||m->op==DG_OP_unlock_arrays_EXT){
+        if(!context||!context->cgl)goto respond;
+        GLenum e=0;
+        if(context->inside_begin)e=GL_INVALID_OPERATION;
+        else if(m->op==DG_OP_lock_arrays_EXT){int32_t first=0,count=0;memcpy(&first,&m->args[0],sizeof first);memcpy(&count,&m->args[1],sizeof count);
+            if(first<0||count<0)e=GL_INVALID_VALUE;else if(count==0)e=GL_INVALID_VALUE;}
+        if(e&&!context->error)context->error=e;
+        goto respond;
+    }
+#endif
     if(context && (context->element_vbo_limit || context->element_snapshot_count || context->element_snapshot_error) && !context->inside_begin &&
        m->op!=DG_ARRAY_ELEMENT_STATE && m->op!=DG_OP_begin && m->op!=DG_OP_array_element)
         DGHostReleaseArrayElements(context);
@@ -2803,6 +2817,10 @@ static int DGInterpretCommand(struct DGInterpreter *s,int fd,struct DGMessage *m
                     if(DGHostHasExtension(ext,completed[i])){
                         size_t used=strlen(out);snprintf(out+used,4096-used," %s",completed[i]);
                     }
+#ifdef __linux__
+                /* implemented by the host as validated no-ops (see DGInterpretCommand): always exact, independent of the host driver */
+                {size_t used=strlen(out);snprintf(out+used,4096-used," GL_EXT_compiled_vertex_array");}
+#endif
             }
             DGAppendIndexedExtensions(out,4096,ext,m->args[3],m->args[4]);
             DGAppendTextureExtensions(out,4096,ext,m->args[3],m->args[4],m->args[5]);
