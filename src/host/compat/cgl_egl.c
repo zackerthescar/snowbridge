@@ -12,6 +12,7 @@
  */
 #define _GNU_SOURCE 1
 #include "sb-egl.h"
+#include "sb-alias.h"
 #include <time.h>
 #include <GL/gl.h>
 #include <GL/glext.h>
@@ -361,6 +362,8 @@ static void ctx_free(struct sb_ctx *c)
     __atomic_sub_fetch(&live_contexts, 1, __ATOMIC_ACQ_REL);
     EGLDisplay d = sb_egl_display();
     if (c->group && __atomic_load_n(&c->group->refs, __ATOMIC_ACQUIRE) == 1) sb_iosurface_group_closing(c->group);
+    for (int i = 0; i < c->n_alias_dirty; ++i) sb_alias_release(c->alias_dirty[i]);
+    c->n_alias_dirty = 0;
     if (c->egl != EGL_NO_CONTEXT) { bind_api(); eglDestroyContext(d, c->egl); }
     struct sb_group *g = c->group;
     if (g && __atomic_sub_fetch(&g->refs, 1, __ATOMIC_ACQ_REL) == 0) {
@@ -570,13 +573,16 @@ unsigned SBCGLResetStatus(unsigned min_interval_ms)
     CGLContextObj cur = CGLGetCurrentContext(); if (!cur) return 0;
     struct sb_ctx *c = SB_CTX(cur);
     if (c->reset_status) return c->reset_status;                           /* sticky */
+    static int fake = -1; static int polls;
+    if (fake < 0) { const char *e = getenv("SNOWBRIDGE_TEST_FAKE_RESET"); fake = e ? atoi(e) : 0; }
+    if (fake > 0 && ++polls == fake) { c->reset_status = 0x8253; return c->reset_status; }
+    /* clock_gettime was 22% of the executor thread on Xonotic (tens of thousands of reply commands per second): only look at the clock on every
+     * 64th call; a reset is then noticed within 64 commands or 64 * (time between commands), which is far below any meaningful latency. */
+    if ((++c->reset_calls & 63) != 1) return 0;
     struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
     uint64_t now = (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
     if (c->reset_polled && now - c->reset_polled < min_interval_ms) return 0;
     c->reset_polled = now ? now : 1;
-    static int fake = -1; static int polls;
-    if (fake < 0) { const char *e = getenv("SNOWBRIDGE_TEST_FAKE_RESET"); fake = e ? atoi(e) : 0; }
-    if (fake > 0 && ++polls == fake) { c->reset_status = 0x8253; return c->reset_status; }
     typedef unsigned (*fn)(void); static fn f; static int looked;
     if (!looked) { looked = 1; f = (fn)eglGetProcAddress("glGetGraphicsResetStatus"); if (!f) f = (fn)eglGetProcAddress("glGetGraphicsResetStatusARB");
                    if (!f) f = (fn)eglGetProcAddress("glGetGraphicsResetStatusKHR"); }

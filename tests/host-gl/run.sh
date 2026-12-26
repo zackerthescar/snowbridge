@@ -4,11 +4,13 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 if [ -z "${IN_NIX_SHELL:-}" ]; then exec nix develop -c "$0" "$@"; fi
 LIB=${LIB:-.build/host/libsnowbridge-host.so}
+# aliased IOSurface storage is opt-in in the product until guest acceptance; the tests exercise it (SNOWBRIDGE_GL_ALIAS=0 tests/host-gl/run.sh = CPU-copy path)
+export SNOWBRIDGE_GL_ALIAS=${SNOWBRIDGE_GL_ALIAS:-1}
 OUT=.build/host/tests; mkdir -p $OUT
 W=.build/host/wire
 V=third_party/vim
 SANFLAG=""; case "$LIB" in *asan*) SANFLAG="-fsanitize=address,undefined";; esac
-TESTS=${TESTS:-basic render strings threads coherence timeout reset}
+TESTS=${TESTS:-basic render strings threads coherence timeout reset present}
 for t in $TESTS; do
   # coherence calls the compat layer (CGL, IOSurface, hooked GL) directly instead of the wire protocol
   EXTRA=(); [ "$t" = coherence ] && EXTRA=(-I .build/host/gen "$(realpath "$LIB")" -lOpenGL "-Wl,-rpath,$(dirname "$(realpath "$LIB")")")

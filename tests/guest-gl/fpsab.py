@@ -98,6 +98,7 @@ def main():
                 env = dict(os.environ, **cenv, **extra)
                 vm = boot(env, "%d-%s-%s" % (r, cname, name))
                 for tname, cmd, proc, pat, log in tests:
+                    if tname.startswith("oa") and extra.get("OA_EXTRA"): cmd = cmd + " " + extra["OA_EXTRA"]      # e.g. OA_EXTRA='+set r_primitives 2' (control arm)
                     t1 = time.time(); fps, line = timedemo(env, cmd, proc, pat, log, 600); line += " (%.0f s)" % (time.time() - t1)
                     print(r, cname, name, tname, fps, "|", line, flush=True)
                     out.write("%d,%s,%s,%s,%s\n" % (r, cname, name, tname, fps)); out.flush()

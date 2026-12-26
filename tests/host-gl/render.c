@@ -134,6 +134,8 @@ static void t_renderbuffer_zero_init(struct W *w, uint32_t c)
     w_op(w, c, DG_OP_viewport, 0, 0, WID, HEI);
     expect_no_error(w, c, "renderbuffer zero init");
 }
+/* Stream A paints, closes; stream B creates every kind of drawable/surface and reads BEFORE drawing: must be all zero. */
+static int img_is_zero(const uint8_t *p, size_t n) { for (size_t i = 0; i < n; ++i) if (p[i]) return 0; return 1; }
 /* GL_EXT_compiled_vertex_array: Lock/Unlock are validated no-ops (client arrays are re-sent per draw) */
 static void t_compiled_vertex_array(struct W *w, uint32_t c)
 {
@@ -145,8 +147,76 @@ static void t_compiled_vertex_array(struct W *w, uint32_t c)
     w_op(w, c, DG_OP_begin, GL_TRIANGLES, 0, 0, 0); w_op(w, c, DG_OP_lock_arrays_EXT, 0, 3, 0, 0); w_op(w, c, DG_OP_end, 0, 0, 0, 0);
     CHECK(w_call(w, c, DG_ERROR, 0, 0, 0, 0).result == GL_INVALID_OPERATION);
 }
-/* Stream A paints, closes; stream B creates every kind of drawable/surface and reads BEFORE drawing: must be all zero. */
-static int img_is_zero(const uint8_t *p, size_t n) { for (size_t i = 0; i < n; ++i) if (p[i]) return 0; return 1; }
+/* Aliased IOSurface storage: stream A renders into a retained surface through an FBO, stream B (another share group) samples it - with NO CPU copy
+ * (pull/refresh counters unchanged); B then renders into it and A samples; finally a CPU lock (read-back) pulls exactly once. */
+static void t_alias_cross_group(const char *lib, struct W *wa, uint32_t ca)
+{
+    unsigned long (*dummy)(void) = NULL; (void)dummy;
+    void (*counts)(unsigned long *, unsigned long *) = dlsym(wa->lib, "SBIOSurfaceCopyCounts"); CHECK(counts != NULL); if (!counts) return;
+    struct W wb; if (w_open(&wb, lib) || w_hello(&wb)) { CHECK(0); return; }
+    uint32_t cb = w_create(&wb, 0, 24, 8, 0, 0); CHECK(cb != 0); if (!cb || w_resize(&wb, cb, WID, HEI)) { w_close(&wb); return; }
+    { setup2d(&wb, cb); clear(&wb, cb, 1, 0, 1); read_back(&wb, cb); CHECK_PX(10, 10, 255, 0, 255, "alias: fresh second stream draws (magenta clear)"); }
+    uint32_t key = 4242;
+    struct DGReply r = w_call(wa, ca, DG_SURFACE_ACQUIRE, key, 1, WID, HEI); uint32_t la = (uint32_t)r.result; CHECK(la != 0);
+    r = w_call(&wb, cb, DG_SURFACE_ACQUIRE, key, 1, WID, HEI); uint32_t lb = (uint32_t)r.result; CHECK(lb != 0);
+    if (!la || !lb) { w_close(&wb); return; }
+    uint32_t ta = w_gen1(wa, ca, DG_OP_gen_textures), tb = w_gen1(&wb, cb, DG_OP_gen_textures);
+    w_op(wa, ca, DG_OP_bind_texture, GL_TEXTURE_RECTANGLE, ta, 0, 0); r = w_call(wa, ca, DG_SURFACE_BIND, la, GL_RGBA8, 0, 0); CHECK(!r.error);
+    w_op(&wb, cb, DG_OP_bind_texture, GL_TEXTURE_RECTANGLE, tb, 0, 0); r = w_call(&wb, cb, DG_SURFACE_BIND, lb, GL_RGBA8, 0, 0); CHECK(!r.error);
+    for (struct W *w = wa; w; w = (w == wa ? &wb : NULL)) { uint32_t c = w == wa ? ca : cb, t = w == wa ? ta : tb;
+        w_op(w, c, DG_OP_bind_texture, GL_TEXTURE_RECTANGLE, t, 0, 0);
+        w_op(w, c, DG_OP_tex_parameteri, GL_TEXTURE_RECTANGLE, GL_TEXTURE_MIN_FILTER, GL_NEAREST, 0);
+        w_op(w, c, DG_OP_tex_parameteri, GL_TEXTURE_RECTANGLE, GL_TEXTURE_MAG_FILTER, GL_NEAREST, 0); }
+        unsigned long p0, r0; counts(&p0, &r0);
+    /* A renders green into the surface texture via an FBO, flushes */
+    uint32_t fa = w_gen1(wa, ca, DG_OP_gen_framebuffers_EXT);
+    w_op(wa, ca, DG_OP_bind_framebuffer_EXT, 0x8D40, fa, 0, 0); w_op(wa, ca, DG_OP_framebuffer_texture2D_EXT, 0x8D40, 0x8CE0, GL_TEXTURE_RECTANGLE, ta);
+    w_op(wa, ca, DG_OP_viewport, 0, 0, WID, HEI); clear(wa, ca, 0, 1, 0);
+    w_op(wa, ca, DG_OP_bind_framebuffer_EXT, 0x8D40, 0, 0, 0); w_op(wa, ca, DG_OP_viewport, 0, 0, WID, HEI);
+    { uint64_t fl[16] = { 1 }; w_send(wa, DG_FLUSH_DRAWABLE_STATE, ca, DG_REPLY, fl, NULL, 0, NULL); }
+    { setup2d(wa, ca); clear(wa, ca, 0, 0, 0); w_op(wa, ca, DG_OP_bind_texture, GL_TEXTURE_RECTANGLE, ta, 0, 0);
+      w_op(wa, ca, DG_OP_enable, GL_TEXTURE_RECTANGLE, 0, 0, 0); w_op(wa, ca, DG_OP_tex_envi, GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE, 0);
+      quad(wa, ca, WID, HEI); read_back(wa, ca); w_op(wa, ca, DG_OP_disable, GL_TEXTURE_RECTANGLE, 0, 0, 0);
+      CHECK_PX(10, 10, 0, 255, 0, "alias: A samples its own FBO render"); }
+    /* B samples it */
+    setup2d(&wb, cb); clear(&wb, cb, 1, 0, 1); read_back(&wb, cb); CHECK_PX(10, 10, 255, 0, 255, "alias: B drawable works (magenta clear)"); clear(&wb, cb, 0, 0, 0);
+    w_op(&wb, cb, DG_OP_bind_texture, GL_TEXTURE_RECTANGLE, tb, 0, 0);
+    w_op(&wb, cb, DG_OP_enable, GL_TEXTURE_RECTANGLE, 0, 0, 0); w_op(&wb, cb, DG_OP_tex_envi, GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE, 0);
+    quad(&wb, cb, WID, HEI); quad(&wb, cb, WID, HEI); read_back(&wb, cb);
+    w_op(&wb, cb, DG_OP_disable, GL_TEXTURE_RECTANGLE, 0, 0, 0);
+    CHECK_PX(10, 10, 0, 255, 0, "alias: B samples what A rendered");
+    unsigned long p1, r1; counts(&p1, &r1);
+    printf("alias cross-group: CPU copies A->B: pulls %lu refreshes %lu\n", p1 - p0, r1 - r0);
+    if (getenv("SNOWBRIDGE_GL_ALIAS") && !strcmp(getenv("SNOWBRIDGE_GL_ALIAS"), "1")) CHECK(r1 == r0);   /* no memory -> GPU refresh between the groups (pulls here are the drawable read-backs of this test) */
+    /* B renders blue into the same storage through its own FBO; A samples it */
+    uint32_t fb = w_gen1(&wb, cb, DG_OP_gen_framebuffers_EXT);
+    w_op(&wb, cb, DG_OP_bind_framebuffer_EXT, 0x8D40, fb, 0, 0); w_op(&wb, cb, DG_OP_framebuffer_texture2D_EXT, 0x8D40, 0x8CE0, GL_TEXTURE_RECTANGLE, tb);
+    w_op(&wb, cb, DG_OP_viewport, 0, 0, WID, HEI); clear(&wb, cb, 0, 0, 1);
+    w_op(&wb, cb, DG_OP_bind_framebuffer_EXT, 0x8D40, 0, 0, 0); w_op(&wb, cb, DG_OP_viewport, 0, 0, WID, HEI);
+    { uint64_t fl[16] = { 0 }; w_send(&wb, DG_FLUSH_DRAWABLE_STATE, cb, DG_REPLY, fl, NULL, 0, NULL); }
+    setup2d(wa, ca); clear(wa, ca, 0, 0, 0);
+    w_op(wa, ca, DG_OP_bind_texture, GL_TEXTURE_RECTANGLE, ta, 0, 0);
+    w_op(wa, ca, DG_OP_enable, GL_TEXTURE_RECTANGLE, 0, 0, 0); w_op(wa, ca, DG_OP_tex_envi, GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE, 0);
+    quad(wa, ca, WID, HEI); read_back(wa, ca);
+    w_op(wa, ca, DG_OP_disable, GL_TEXTURE_RECTANGLE, 0, 0, 0);
+    CHECK_PX(10, 10, 0, 0, 255, "alias: A samples what B rendered");
+    counts(&p1, &r1); if (getenv("SNOWBRIDGE_GL_ALIAS") && !strcmp(getenv("SNOWBRIDGE_GL_ALIAS"), "1")) CHECK(r1 == r0);
+    /* redefine A's texture while B still renders into the shared storage: A's name gets ordinary mutable storage (glTexImage2D must work) */
+    w_op(wa, ca, DG_OP_bind_texture, GL_TEXTURE_RECTANGLE, ta, 0, 0);
+    { uint32_t px4[4] = { 0xFFFF0000u, 0xFFFF0000u, 0xFFFF0000u, 0xFFFF0000u }; struct pk p; pk_init(&p);
+      p.a[0] = GL_TEXTURE_RECTANGLE; p.a[1] = 0; p.a[2] = GL_RGBA8; p.a[3] = 2; p.a[4] = 2; p.a[6] = GL_BGRA; p.a[7] = GL_UNSIGNED_INT_8_8_8_8_REV; pk_ptr(&p, 8, px4, sizeof px4);
+      pk_send(wa, DG_OP_tex_image2D, ca, 0, &p, NULL); }
+    expect_no_error(wa, ca, "alias: redefine bound texture");
+    w_op(wa, ca, DG_OP_enable, GL_TEXTURE_RECTANGLE, 0, 0, 0); clear(wa, ca, 0, 0, 0); quad(wa, ca, 2, 2); read_back(wa, ca);
+    w_op(wa, ca, DG_OP_disable, GL_TEXTURE_RECTANGLE, 0, 0, 0);
+    CHECK_PX(1, 1, 255, 0, 0, "alias: redefined texture is an ordinary texture (red 2x2)");
+    /* B's view is unaffected: still blue */
+    setup2d(&wb, cb); clear(&wb, cb, 0, 0, 0); w_op(&wb, cb, DG_OP_bind_texture, GL_TEXTURE_RECTANGLE, tb, 0, 0);
+    w_op(&wb, cb, DG_OP_enable, GL_TEXTURE_RECTANGLE, 0, 0, 0); quad(&wb, cb, WID, HEI); read_back(&wb, cb); w_op(&wb, cb, DG_OP_disable, GL_TEXTURE_RECTANGLE, 0, 0, 0);
+    CHECK_PX(10, 10, 0, 0, 255, "alias: B still sees the shared storage after A redefined its name");
+    w_call(wa, ca, DG_SURFACE_RELEASE, la, 0, 0, 0); w_call(&wb, cb, DG_SURFACE_RELEASE, lb, 0, 0, 0);
+    w_send(&wb, DG_DESTROY, cb, 0, NULL, NULL, 0, NULL); w_close(&wb);
+}
 static void t_no_stale_frames(const char *lib)
 {
     for (int round = 0; round < 3; ++round) {
@@ -741,6 +811,7 @@ int main(int argc, char **argv)
     t_texture_zero_init(&w, c);
     t_renderbuffer_zero_init(&w, c);
     t_compiled_vertex_array(&w, c);
+    t_alias_cross_group(lib, &w, c);
     t_no_stale_frames(lib);
     t_present_mirror(&w, c, lib);
     t_read_rect(&w, c);

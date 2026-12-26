@@ -45,7 +45,9 @@ PY
 OPENCL=${SNOWBRIDGE_OPENCL:-1}
 DEFS=(-DVIM_PASSTHROUGH_OPENGL_INPROCESS=1 -DSNOWBRIDGE_NO_VIDEO)
 LIBS=(-lEGL -lOpenGL -lpthread -ldl -lm)
-INCS=(-I"$OUT/wire" -I"$COMPAT" -I"$COMPAT/include" -I"$OUT/gen" -I"$VIM/PassthroughOpenCL" -I"$VIM/PassthroughVideo")
+INCS=(-I"$OUT/wire" -I"$COMPAT" -I"$COMPAT/include" -I"$OUT/gen" -I"$VIM/PassthroughOpenCL" -I"$VIM/PassthroughVideo" -I"$ROOT/src/device")
+# Vulkan is only the allocator for aliased IOSurface storage (src/host/compat/sb_alias.c); without it everything falls back to CPU copies
+if pkg-config --exists vulkan 2>/dev/null; then DEFS+=(-DSB_HAVE_VULKAN=1 $(pkg-config --cflags vulkan)); LIBS+=($(pkg-config --libs vulkan)); fi
 if [ "$OPENCL" = 0 ]; then DEFS+=(-DSNOWBRIDGE_NO_OPENCL); else LIBS+=(-lOpenCL); fi
 CFLAGS=(-std=gnu11 -O2 -g -fno-omit-frame-pointer -fPIC -fno-strict-aliasing -Wall -Wno-misleading-indentation
         -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable -Wno-format -Wno-unused-label -Wno-int-in-bool-context -Wno-unused-value -Wno-parentheses -Wno-unused-result -Wno-address -Wno-array-bounds
@@ -94,9 +96,9 @@ PY
 
 # 4. compile: executor TU (hidden visibility, one exported entry) + compat objects (default visibility)
 cc "${CFLAGS[@]}" "${DEFS[@]}" "${INCS[@]}" -fvisibility=hidden -include "$COMPAT/sb-preamble.h" -c "$GLSRC/passthrough-opengl-host.c" -o "$OUT/obj/executor.o"
-for f in cf iosurface iosurface_consts cgl_egl cgl_iosurface pixelstore ycbcr policy glproc apple_emul dispatch zero_init; do
+for f in cf iosurface iosurface_consts cgl_egl cgl_iosurface pixelstore ycbcr policy glproc apple_emul dispatch zero_init sb_alias sb_present; do
   cc "${CFLAGS[@]}" "${DEFS[@]}" -DGL_GLEXT_PROTOTYPES=1 -DSB_COMPAT_INTERNAL=1 -I"$COMPAT" -I"$COMPAT/include" -I"$OUT/gen" -c "$COMPAT/$f.c" -o "$OUT/obj/$f.o"
 done
 cc "${CFLAGS[@]}" -I"$COMPAT" -c "$OUT/gen/glproc-table.c" -o "$OUT/obj/glproc-table.o"
-cc -shared "${CFLAGS[@]}" -o "$OUT/libsnowbridge-host.so" "$OUT"/obj/*.o "${LIBS[@]}"
+cc -shared "${CFLAGS[@]}" ${SB_LDEXTRA:-} -o "$OUT/libsnowbridge-host.so" "$OUT"/obj/*.o ${SB_EXTRA_OBJ:-} "${LIBS[@]}"
 echo "built $OUT/libsnowbridge-host.so"

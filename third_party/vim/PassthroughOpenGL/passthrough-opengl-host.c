@@ -2312,6 +2312,9 @@ static int DGInterpreterFastRead(struct DGInterpreter *s,int fd,struct DGMessage
 }
 static int DGInterpret(struct DGInterpreter *,int,struct DGMessage *);
 #include "passthrough-opengl-compact-host.c"
+#ifdef __linux__
+void sb_iosurface_publish_current(void);
+#endif
 static int DGInterpretCommand(struct DGInterpreter *s,int fd,struct DGMessage *m)
 {
     uint32_t original_flags=m->flags;
@@ -3115,6 +3118,11 @@ static int DGInterpretCommand(struct DGInterpreter *s,int fd,struct DGMessage *m
        context->alias_group->backing_write_serial!=UINT64_MAX)++context->alias_group->backing_write_serial;
 #endif
 respond:
+#ifdef __linux__
+    /* A consumer in another share group may act as soon as our reply arrives: publish what this context wrote into shared IOSurface storage BEFORE
+     * replying. */
+    if(!error&&(m->flags&DG_REPLY))sb_iosurface_publish_current();
+#endif
     if(error) { fprintf(stderr,"PassthroughOpenGL rejected op=%u context=%u bytes=%u\n",m->op,m->context,m->bytes);return -1; }
     /* An ordered native observation, not a prediction from a setter. A
      * query's ordinary result remains valid even with an older GL error;
@@ -3183,6 +3191,7 @@ static void SBDumpDraw(const struct DGMessage *m,const char *when)
 static int SBOplogEnabled(void){static int v=-1;if(v<0)v=getenv("SNOWBRIDGE_GL_OPLOG")!=NULL;return v;}
 #include "sb-writeops.h"
 void sb_iosurface_note_draw_after(void);
+void sb_iosurface_publish_current(void);
 unsigned SBCGLResetStatus(unsigned);
 static int SBOpMayWrite(uint32_t op){return op<SB_WRITEOPS_N?sb_op_writes[op]:(op==DG_DRAW||op==DG_DRAW_INSTANCED_ARRAYS);}
 static int DGInterpretObserved(struct DGInterpreter *,int,struct DGMessage *);
@@ -3195,6 +3204,7 @@ static int DGInterpret(struct DGInterpreter *s,int fd,struct DGMessage *m)
     if(sb_slow_done)sb_slow_done=0;else SBTestSlowOp(op,m->args[0]);
     int r=DGInterpretObserved(s,fd,m);
     if(SBOpMayWrite(op))sb_iosurface_note_draw_after();
+    if(op==DG_OP_finish||op==DG_OP_flush||op==DG_FLUSH_DRAWABLE_STATE||op==DG_FLUSH_IOSURFACE_STATE||(m->flags&DG_REPLY)||op==DG_DESTROY)sb_iosurface_publish_current();
     /* GPU reset detection: after commands that wait for the GPU (replies, finish) and every 256th command otherwise. */
     {static __thread unsigned count;
      if(!r&&((++count&255)==0||op==DG_OP_finish||op==DG_OP_flush||(m->flags&DG_REPLY))){

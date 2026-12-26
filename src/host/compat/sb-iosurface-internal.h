@@ -20,6 +20,8 @@ struct __IOSurface {
     uint64_t mem_seq;             /* seq the CPU memory reflects */
     struct SBSurfaceBinding *bindings;
     struct SBSurfaceBinding *gpu_writer;   /* binding whose texture holds data newer than memory */
+    struct sb_alias *alias;       /* one GPU allocation shared by all alias bindings (sb_alias.c); NULL = CPU-copy mode */
+    uint64_t alias_seq;           /* seq of the memory contents the alias storage holds (valid while no alias writer is dirty) */
 };
 /* Implemented in cgl_iosurface.c. Called with surface->mutex NOT held. */
 int sb_iosurface_before_lock(struct __IOSurface *s);               /* pull GPU-newer data into memory */

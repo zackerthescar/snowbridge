@@ -34,7 +34,8 @@ struct sb_ctx {
     int transform_hint;             /* GL_TRANSFORM_HINT_APPLE (0 = GL_DONT_CARE default) */
     int draw_fbo;                   /* currently bound DRAW framebuffer as seen by the bind hooks (cgl_iosurface.c) */
     struct sb_fbo_att { GLint fbo; GLuint tex[8]; unsigned epoch; } fbos[16]; int nfbos;   /* colour attachments per FBO name (kept by the attach hooks) */
-    unsigned reset_status; uint64_t reset_polled;   /* GPU reset detection (SBCGLResetStatus) */
+    unsigned reset_status, reset_calls; uint64_t reset_polled;   /* GPU reset detection (SBCGLResetStatus) */
+    struct sb_alias *alias_dirty[8]; int n_alias_dirty; unsigned reader_gen; int reader_fbo;   /* aliased surfaces this context has drawn into since its last publish */
     int in_begin;                   /* between glBegin and glEnd as seen through the hooks */
     char version_string[160], glsl_string[32];
     char *extension_string;         /* guest-facing host extensions + emulated APPLE ones (apple_emul.c) */   /* guest-visible GL_VERSION / GLSL version (apple_emul.c) */
@@ -72,3 +73,12 @@ int sb_debug_enabled(void);
 void sb_group_wait_handoff(struct sb_group *g);
 
 EGLContext sb_create_shared_egl_context(EGLContext share);
+
+void sb_iosurface_publish_current(void);   /* cgl_iosurface.c: fence-publish the aliased surfaces the current context wrote (call at flush/finish/reply points) */
+
+/* sb_present.c (GPU presentation hand-off, see src/device/sb-present.h) */
+int sb_present_active(void);
+int sb_present_mirror_wanted(void);
+int sb_present_ready(void);
+void sb_present_stopped(void);
+uint64_t sb_present_submit(struct __IOSurface *surface, int w, int h, uint64_t guest_offset, uint32_t guest_pitch, void *token, int (*wait)(void *), void (*done)(void *));

@@ -248,3 +248,57 @@ Cause: the window drawable is pulled GPU->CPU (3 MB glGetTexImage, ~1.2 ms) on E
 `dirty` tracking now skips those.  The write-marking machinery itself is not the cost (NO_NOTE=aw: attach-time writer + always-pull = 129 = same as HEAD).
 Remaining gap to 7675d01 (~14% with robust off): not isolated - candidates are the hooks that became active after the mipmap #undef fix (bind/param/sub-image),
 the dispatcher wrapper and the reset polls.
+
+## Cross-share-group storage probe (tests/host-gl/share-probe.c, run-share-probe.sh) - measured 2026-12-26, NVIDIA 620.85 (RTX 4090) and Mesa 26.3.2 (radeonsi)
+Cases: texture target {2D, RECTANGLE} x {RGBA8, RGBA16F}; A and B are contexts of the SAME EGL display that are NOT in a share group. Per case: B samples what A
+painted; B renders into the shared storage as FBO colour target and A reads it; A repaints after B bound (liveness: alias, not snapshot); 300 hand-offs with
+only glFlush on the producer (stale reads counted).
+| mechanism | 2D | RECTANGLE | notes |
+|---|---|---|---|
+| (a) EGL_KHR_gl_texture_2D_image + glEGLImageTargetTexStorageEXT/Texture2DOES | PASS both GPUs, both formats; live; 0/300 stale; bind 6-12 us | **UNSUPPORTED**: eglCreateImage(EGL_GL_TEXTURE_2D) refuses a RECTANGLE texture (0x300c); importing a 2D image as RECTANGLE fails (GL_INVALID_ENUM/OPERATION) | cheapest, no Vulkan |
+| (b) Vulkan memory (opaque fd) + GL_EXT_memory_object_fd, glTexStorageMem2DEXT | PASS both GPUs, both formats; live; 0/300 stale; bind 4-136 us (import per context) | **PASS** (RECTANGLE accepted by glTexStorageMem2DEXT on both) | needs a Vulkan device matched by GL_DEVICE_UUID_EXT; dedicated allocation; GL_TILING_TYPE optimal |
+| (c) one EGL share group for everything (caller translates names) | PASS | PASS | no aliasing work at all; per-guest name translation + isolation by convention only |
+Hand-off cost (A paints 256x128, flush; B samples; per iteration): 25-45 us for all mechanisms (same as one share group).
+Ordering: with only glFlush on the producer there were 0/300 stale reads on both drivers (implicit same-GPU sync); this is empirical, not guaranteed - use
+GL_EXT_semaphore_fd or a fence+client-wait hand-off (the existing fence handoff) for correctness.
+dma-buf export of an EGLImage (EGL_MESA_image_dma_buf_export, for the presentation consumer): works on both; NVIDIA gives fourcc AB24 with modifier
+0x300000000e08014 (NVIDIA block-linear), Mesa gives fourcc AB24 modifier DRM_FORMAT_MOD_INVALID (implicit) - a consumer EGLDisplay on another GPU/driver can only import NVIDIA
+modifiers through NVIDIA's own EGL.
+Conclusion: IOSurface RECTANGLE textures (what Apple clients bind) can only alias via (b) or (c); (a) works for 2D textures and for the presenter's dma-buf export.
+
+## Aliased IOSurface storage (SNOWBRIDGE_GL_ALIAS=1 enables; default OFF until guest acceptance; tests/host-gl/run.sh sets it to 1) - src/host/compat/sb_alias.c, cgl_iosurface.c
+One GPU allocation per IOSurface: Vulkan allocates an exportable image (opaque fd; the VkDevice is chosen by GL_DEVICE_UUID + GL_DRIVER_UUID; no queue work is
+ever submitted - Vulkan is only the allocator), every binding (CGLTexImageIOSurface2D) imports it as a GL_TEXTURE_RECTANGLE via GL_EXT_memory_object_fd +
+glTexStorageMem2DEXT.  Supported: RGBA8, RGBA16F, RGBA32F in COMPAT-profile contexts; everything else (other formats, YCbCr, core contexts, a binding whose size/format
+differs from the surface's first aliased binding, driver without the extensions/UUID match) keeps the CPU-copy path (counted in `alias: ... fallbacks`, one log line).
+- Cross-group visibility needs no copy: refresh/pull between two aliased bindings of one surface is skipped (`same_storage`); writer dirtiness moves between bindings.
+  CPU copies remain only at IOSurfaceLock (pull when the GPU wrote since the last pull) and at an unlocked CPU write (one upload into the shared storage, published by fence).
+- Ordering: EGL fence sync objects (display-wide): the producing context publishes at flush/finish/reply ops (`sb_iosurface_publish_current`), a consuming context waits
+  server-side (eglWaitSyncKHR) at glBindTexture / before a draw that samples the texture (`SNOWBRIDGE_ALIAS_NOSYNC=1` disables, debug).  No glFinish.
+- New storage is zero (glClearTexImage on the first import; memory contents are then uploaded once if the surface already had CPU data).
+- Immutable storage: glTexImage2D/CopyTexImage2D on an aliased name drops the binding (pull first) and re-creates the name as an ordinary mutable texture (params restored,
+  attachments to the currently bound framebuffers and to this context's tracked framebuffers restored).  Framebuffers of OTHER contexts that had the old name attached keep the old object.
+- Process exit: the Vulkan device is destroyed from an atexit handler registered after EGL's (NVIDIA's EGL teardown crashed with a live Vulkan device); streams must be closed before exit.
+- Tests: render.c t_alias_cross_group (two share groups, FBO render in A sampled by B and vice versa, redefinition of A's name, refresh counter unchanged); all earlier tests pass with aliasing on.
+- Not done yet: guest validation (SL/Lion), VRAM budget/trim measurement with 200 windows, semaphore_fd (fences are EGL sync objects), presenter (B).
+
+## GPU presentation hand-off (B) - src/host/compat/sb_present.c, snowbridge-display-sender.h, ABI in src/device/sb-present.h
+Exports `SBPresentRegister / SBPresentRelease / SBPresentRead / SBPresentSetMirror`.  Register creates the presenter's EGL context and probes dma-buf export BEFORE it
+returns (device atexit-order requirement), then starts the `sb-present` worker.  A guest HOLD_PRESENT on a service connection (DGDisplaySubmitSealedMirror) retains the sealed
+version and queues a job (never blocks the interpreter thread; at most 2 queued, newest replaces the oldest = coalescing); the worker waits for the producer's completion sync, imports the
+version's aliased IOSurface allocation (cached per surface, <=16) and does ONE glBlitFramebuffer into one of three exportable 2D RGBA8 slots (dma-bufs exported once per slot with
+EGL_MESA_image_dma_buf_export; buffer_id per slot, fourcc/modifier as the driver reports: NVIDIA block-linear, Mesa implicit), glFinish, then `consumer->present()`.
+y0_top=1 (the guest publishes flipped: first row = top of the screen).  The consumer holds at most two slots; all busy => the frame is dropped; READY (PRESENT_READY) reports 0 while no slot is free or 2 jobs
+are queued.  Not aliased (ALIAS off, other formats): one CPU upload into the slot (counted `cpu_fallbacks`).  `stopped()` fires when the owning service connection closes.  SBPresentRead reads
+a held serial back (BGRA, top row first) on the worker.  The guest-VRAM mirror copy is skipped unless SBPresentSetMirror(1) (then the old IOSurface-lock copy runs as before).
+Resolution change: new slot set once the consumer released the old ones (frames meanwhile coalesce).
+Test: tests/host-gl/present.c (12 frames, orientation marker, pixels via SBPresentRead, 0 pulls/refreshes with alias on, 12 pulls with alias off, stopped(), unregister).
+
+### Known open problem with SNOWBRIDGE_GL_ALIAS=1 (why it stays off): the screen stops advancing with Chess open (SL guest)
+3/4 and 4/4 trials with alias on, against 3/3 fine with it off.  WindowServer polls glTestObjectAPPLE(texture) (host: one glFenceSync per group/object/name, made by
+the polling context); one such fence stayed GL_UNSIGNALED for 45 s.  Creator context == polling context.  SNOWBRIDGE_ALIAS_NOSYNC=1 (no EGL waits) still stalls;
+glFlush after each message did not help.  Not yet tried: SNOWBRIDGE_GL_PRIORITY=medium, ROBUST=0, the group-handoff glWaitSync, a blocking client wait on the fence.
+Guest frame rates measured with alias on before this was found are invalid (a stalled compositor gives the game more GPU time).
+### Screen-advance acceptance (tests/guest-gl/advance.py OS LIB TRIALS TAG)
+Chess open; menu-bar clock region must change over 64 s, menu bar present.  2026-12-26: 427864f 10/10 SL + 10/10 Lion; 7b7798a 10/10 + 10/10; this tree with alias off
+10/10 + 10/10.  On Lion the menu bar is absent ~50 s after boot in all three builds and appears once Chess is up.

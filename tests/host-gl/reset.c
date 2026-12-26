@@ -27,5 +27,6 @@ int main(int argc, char **argv)
     for (int i = 0; i < 6; ++i) { usleep(15000); w_call(&b, cb, DG_ERROR, 0, 0, 0, 0); }
     uint8_t img[64 * 48 * 4]; CHECK(w_read_drawable(&b, cb, 64, 48, img) == 0);
     CHECK(!b.failed && img[1] == 255 && img[0] == 0 && img[2] == 0);
+    w_close(&b); w_close(&a);
     printf("%d checks, %d failed\n", g_checks, g_fail); return g_fail != 0;
 }

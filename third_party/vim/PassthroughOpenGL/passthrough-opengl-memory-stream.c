@@ -242,9 +242,7 @@ int DGMemoryStreamCloseAndWait(struct DGMemoryStream *s)
 int DGMemoryStreamWait(struct DGMemoryStream *s,int for_write,size_t bytes,uint64_t timeout_ns)
 {
     if(!s)return 1;
-    struct timespec dl;int timed=timeout_ns>0;
-    if(timed){clock_gettime(CLOCK_REALTIME,&dl);dl.tv_sec+=timeout_ns/1000000000ull;dl.tv_nsec+=(long)(timeout_ns%1000000000ull);
-        if(dl.tv_nsec>=1000000000L){dl.tv_sec++;dl.tv_nsec-=1000000000L;}}
+    struct timespec dl;int timed=timeout_ns>0,have_deadline=0;   /* the deadline (a clock read) is only computed if we really have to wait */
     pthread_mutex_lock(&s->lock);int ready;
     for(;;){
         if(s->closed||s->cancelled){ready=1;break;}
@@ -254,6 +252,8 @@ int DGMemoryStreamWait(struct DGMemoryStream *s,int for_write,size_t bytes,uint6
             else if(bytes<=DG_MEMORY_RING_BYTES-r->used&&bytes<=DG_MEMORY_RING_BYTES)ready=1;       /* fits in the ring */
             else ready=s->server_blocked_reading&&!r->used;}                                           /* large write: executor idle and can consume it */
         if(ready||!timed)break;
+        if(!have_deadline){clock_gettime(CLOCK_REALTIME,&dl);dl.tv_sec+=timeout_ns/1000000000ull;dl.tv_nsec+=(long)(timeout_ns%1000000000ull);
+            if(dl.tv_nsec>=1000000000L){dl.tv_sec++;dl.tv_nsec-=1000000000L;}have_deadline=1;}
         int e=pthread_cond_timedwait(for_write?&s->writable[0]:&s->readable[1],&s->lock,&dl);
         if(e==ETIMEDOUT){ready=0;break;}
         if(e){ready=1;break;}

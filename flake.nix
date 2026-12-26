@@ -11,7 +11,7 @@
       pkgs = import nixpkgs { inherit system; config.allowUnfree = true; };
       lib = pkgs.lib;
 
-      hostDeps = with pkgs; [ libglvnd libGL libGLU mesa libgbm ocl-icd opencl-headers libplist ];
+      hostDeps = with pkgs; [ libglvnd libGL libGLU mesa libgbm ocl-icd opencl-headers libplist vulkan-headers vulkan-loader ];
 
       devPython = pkgs.python3.withPackages (ps: with ps; [ pillow pytest ]);
 
@@ -35,7 +35,7 @@
       executor = pkgs.stdenv.mkDerivation {
         pname = "snowbridge-host";
         version = self.shortRev or self.dirtyShortRev or "dev";
-        src = src [ ./scripts/build-host.sh ./src/host ./third_party/vim ];
+        src = src [ ./scripts/build-host.sh ./src/host ./src/device/sb-present.h ./third_party/vim ];
         nativeBuildInputs = with pkgs; [ pkg-config python3 ];
         buildInputs = hostDeps;
         dontConfigure = true;
