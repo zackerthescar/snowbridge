@@ -237,6 +237,8 @@ to 20 s (Apple menu 0.10-0.15 s); GL waits now last the requested time (one dela
 ## Frames that reach the screen (tests/guest-gl/present.py)
 **RETRACTED 2026-12-26: every window-drag number in this section.** The test pointer was not calibrated and often missed the title bar, so the window
 was not moving. Full-screen, latency and game numbers do not use the pointer and stand.
+Valid re-measurement (device, 2026-12-26; default path, 60 pointer moves/s injected, window moved 57-60/s; composited changes/s, 3 x 15 s):
+SL 1280x800 45/38/44, 1080p 59/53/57, 1440p 37/51/49; Lion 1280x800 59/50/50, 1080p 55/49/50, 1440p 47/46/50.
 How measured: `framemark` draws a frame number as a bar code and reports each swap over UDP; a probe in the device
 (sb-present-probe.h, `SNOWBRIDGE_PRESENT_PROBE`) reads the codes in every rectangle published to QEMU's console surface.
 QEMU ran `-display gtk,zoom-to-fit=off` on a private headless Weston (with `-display none` nothing is published). QEMU sha
