@@ -429,7 +429,8 @@ CGLError CGLSetCurrentContext(CGLContextObj ctx)
     /* Work submitted by a context must be complete before another context of the share group reads what it rendered
      * (IOSurface pulls, glGetTexImage on a texture another context drew into).  Fence + flush when leaving; the readers
      * wait on that fence (sb_group_wait_handoff), and entering contexts wait server-side. */
-    if (tls_current && tls_current != c && tls_current->group) {
+    static int no_handoff = -1; if (no_handoff < 0) no_handoff = getenv("SNOWBRIDGE_NO_HANDOFF") != NULL;
+    if (!no_handoff && tls_current && tls_current != c && tls_current->group) {
         struct sb_group *g = tls_current->group;
         pthread_mutex_lock(&g->lock);
         if (g->handoff) glDeleteSync(g->handoff);
@@ -444,7 +445,7 @@ CGLError CGLSetCurrentContext(CGLContextObj ctx)
         return c ? kCGLBadContext : kCGLNoError;
     }
     tls_current = c;
-    if (c && c->group && c->group->handoff && c->group->last_ctx != c) {
+    if (!no_handoff && c && c->group && c->group->handoff && c->group->last_ctx != c) {
         pthread_mutex_lock(&c->group->lock);
         if (c->group->handoff && c->group->last_ctx != c) glWaitSync(c->group->handoff, 0, GL_TIMEOUT_IGNORED);
         pthread_mutex_unlock(&c->group->lock);

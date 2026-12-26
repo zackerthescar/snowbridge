@@ -63,6 +63,11 @@ void sb_hook_glRenderbufferStorageEXT(GLenum target, GLenum internalformat, GLsi
 void sb_hook_glRenderbufferStorageMultisampleEXT(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height); /* SB_EMULATE glRenderbufferStorageMultisampleEXT sb_hook_glRenderbufferStorageMultisampleEXT : GL_EXT_framebuffer_multisample, GL_VERSION_3_0 */
 void sb_hook_glBindFramebufferEXT(GLenum target, GLuint framebuffer); /* SB_EMULATE glBindFramebufferEXT sb_hook_glBindFramebufferEXT : GL_EXT_framebuffer_object, GL_VERSION_3_0 */
 void sb_hook_glBindFramebuffer(GLenum target, GLuint framebuffer); /* SB_EMULATE glBindFramebuffer sb_hook_glBindFramebuffer : GL_VERSION_3_0 */
+void sb_hook_glGenFramebuffersEXT(GLsizei n, GLuint *framebuffers); /* SB_EMULATE glGenFramebuffersEXT sb_hook_glGenFramebuffersEXT : GL_EXT_framebuffer_object, GL_VERSION_3_0 */
+void sb_hook_glGenFramebuffers(GLsizei n, GLuint *framebuffers); /* SB_EMULATE glGenFramebuffers sb_hook_glGenFramebuffers : GL_VERSION_3_0 */
+void sb_hook_glFramebufferRenderbufferEXT(GLenum target, GLenum attachment, GLenum renderbuffertarget, GLuint renderbuffer); /* SB_EMULATE glFramebufferRenderbufferEXT sb_hook_glFramebufferRenderbufferEXT : GL_EXT_framebuffer_object, GL_VERSION_3_0 */
+void sb_hook_glFramebufferRenderbuffer(GLenum target, GLenum attachment, GLenum renderbuffertarget, GLuint renderbuffer); /* SB_EMULATE glFramebufferRenderbuffer sb_hook_glFramebufferRenderbuffer : GL_VERSION_3_0 */
+void sb_hook_glFramebufferTexture(GLenum target, GLenum attachment, GLuint texture, GLint level); /* SB_EMULATE glFramebufferTexture sb_hook_glFramebufferTexture : GL_VERSION_3_2 */
 #ifdef __cplusplus
 }
 #endif

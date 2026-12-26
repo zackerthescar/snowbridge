@@ -33,7 +33,7 @@ struct sb_ctx {
     int client_storage;             /* GL_UNPACK_CLIENT_STORAGE_APPLE */
     int transform_hint;             /* GL_TRANSFORM_HINT_APPLE (0 = GL_DONT_CARE default) */
     int draw_fbo;                   /* currently bound DRAW framebuffer as seen by the bind hooks (cgl_iosurface.c) */
-    struct { GLint fbo; unsigned gen, epoch; int n; GLuint tex[8]; int valid; } dc;   /* draw-target cache for IOSurface dirty marking */
+    struct sb_fbo_att { GLint fbo; GLuint tex[8]; unsigned epoch; } fbos[16]; int nfbos;   /* colour attachments per FBO name (kept by the attach hooks) */
     unsigned reset_status; uint64_t reset_polled;   /* GPU reset detection (SBCGLResetStatus) */
     int in_begin;                   /* between glBegin and glEnd as seen through the hooks */
     char version_string[160], glsl_string[32];

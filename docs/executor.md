@@ -229,3 +229,22 @@ channel only) keep running, WindowServer included; if the driver reports INNOCEN
 Not possible: splitting a single long draw (the TDR-style watchdog is per submission).  Priority LOW is requested and reads back as LOW
 (eglQueryContext) on both drivers; whether the scheduler honours it was not measured (no long draws on the display GPU).
 Test: tests/host-gl/reset.c with `SNOWBRIDGE_TEST_FAKE_RESET=n` (the n-th poll reports GUILTY): stream A is closed with the log line, stream B keeps working.
+
+## Lion Xonotic timedemo bisect (tests/guest-gl/fpsab.py, Lion, 1 boot per arm, frozen QEMU; fps)
+| arm | fps |
+|---|---|
+| 7675d01 (= 311d0e8 executor) | 181 / 177 (179) |
+| fc8da70 | 140 |
+| cf07bcd | 132 |
+| 1829443 | 145 |
+| HEAD 0238540 (before this round) | 129 / 129 |
+| HEAD + SNOWBRIDGE_GL_PRIORITY=medium | 128 / 128 (LOW priority costs nothing) |
+| HEAD + NO_HANDOFF / NO_ZERO_TEXTURES / SOFTWARE_SCREEN=0 | 132 / 127 / 127 (no effect) |
+| HEAD + SNOWBRIDGE_GL_ROBUST=0 | 140 (robust contexts cost ~5-7%) |
+| HEAD + NO_NOTE (no writers => no pulls: invalid as a correctness arm) | 216 |
+| **new: pull only when the writer is dirty (SNOWBRIDGE_PULL_ALWAYS=1 = old)** | **147** (129 with PULL_ALWAYS) |
+| new + ROBUST=0 | 155 |
+Cause: the window drawable is pulled GPU->CPU (3 MB glGetTexImage, ~1.2 ms) on EVERY guest IOSurfaceLock even when nothing was rendered since the last pull;
+`dirty` tracking now skips those.  The write-marking machinery itself is not the cost (NO_NOTE=aw: attach-time writer + always-pull = 129 = same as HEAD).
+Remaining gap to 7675d01 (~14% with robust off): not isolated - candidates are the hooks that became active after the mipmap #undef fix (bind/param/sub-image),
+the dispatcher wrapper and the reset polls.

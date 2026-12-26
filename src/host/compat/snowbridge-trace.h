@@ -11,8 +11,10 @@ static struct { uint64_t n,bytes,ns,max_ns; } sb_trace_tab[SB_TRACE_SLOTS];
 static pthread_mutex_t sb_trace_lock=PTHREAD_MUTEX_INITIALIZER;
 static uint64_t sb_trace_last;
 static unsigned SBTraceSlot(uint32_t op){return op>=0x10000u&&op<0x10000u+0x100u?(op-0x10000u)+1000u:op<1000u?op:SB_TRACE_SLOTS-1;}
+void SBIOSurfaceStatsString(char *buf,size_t n);
 static void SBTraceSummary(uint64_t now)
 {
+    {char st[200];SBIOSurfaceStatsString(st,sizeof st);fprintf(stderr,"snowbridge-gl: %s\n",st);}
     fprintf(stderr,"snowbridge-gl: trace (top by time, last 3 s window cumulative)\n");
     for(int pick=0;pick<8;++pick){
         unsigned best=SB_TRACE_SLOTS;uint64_t bt=0;
