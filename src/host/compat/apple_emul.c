@@ -14,6 +14,18 @@
 void sb_emul_glBindVertexArrayAPPLE(GLuint a) { glBindVertexArray(a); }
 /* EXT entry points with a core twin (see sb-gl-apple.h) */
 void sb_emul_glBindBufferBaseEXT(GLenum t, GLuint i, GLuint b) { glBindBufferBase(t, i, b); }
+void sb_emul_glTransformFeedbackVaryingsEXT(GLuint p, GLsizei n, const char *const *v, GLenum mode) { glTransformFeedbackVaryings(p, n, v, mode); }
+void sb_emul_glBindBufferOffsetEXT(GLenum t, GLuint i, GLuint b, GLintptr offset)
+{
+    GLint size = 0;
+    if (!b) { glBindBufferBase(t, i, 0); return; }
+    glBindBuffer(t, b); glGetBufferParameteriv(t, GL_BUFFER_SIZE, &size);        /* the call binds the generic point too */
+    glBindBufferRange(t, i, b, offset, size > offset ? (size - offset) & ~(GLsizeiptr)3 : 0);
+}
+void sb_emul_glFramebufferTextureFaceEXT(GLenum t, GLenum att, GLuint tex, GLint level, GLenum face) { glFramebufferTexture2D(t, att, face, tex, level); }
+void sb_emul_glStencilFuncSeparateATI(GLenum front, GLenum back, GLint ref, GLuint mask)
+{ glStencilFuncSeparate(GL_FRONT, front, ref, mask); glStencilFuncSeparate(GL_BACK, back, ref, mask); }
+void sb_emul_glStencilOpSeparateATI(GLenum face, GLenum sf, GLenum dpf, GLenum dpp) { glStencilOpSeparate(face, sf, dpf, dpp); }
 void sb_emul_glBindBufferRangeEXT(GLenum t, GLuint i, GLuint b, GLintptr o, GLsizeiptr n) { glBindBufferRange(t, i, b, o, n); }
 void sb_emul_glBeginTransformFeedbackEXT(GLenum mode) { glBeginTransformFeedback(mode); }
 void sb_emul_glEndTransformFeedbackEXT(void) { glEndTransformFeedback(); }
@@ -25,7 +37,22 @@ void sb_emul_glGenVertexArraysAPPLE(GLsizei n, GLuint *a) { glGenVertexArrays(n,
 GLboolean sb_emul_glIsVertexArrayAPPLE(GLuint a) { return glIsVertexArray(a); }
 /* GL_APPLE_flush_buffer_range's FlushMappedBufferRangeAPPLE == glFlushMappedBufferRange(target, offset, length)
  * for buffers mapped with MAP_FLUSH_EXPLICIT. */
-void sb_emul_glFlushMappedBufferRangeAPPLE(GLenum t, GLintptr o, GLsizeiptr s) { glFlushMappedBufferRange(t, o, s); }
+void sb_emul_glFlushMappedBufferRangeAPPLE(GLenum t, GLintptr o, GLsizeiptr s)
+{
+    /* The APPLE call is legal on an ordinary mapping (glMapBuffer); core only accepts an explicit-flush one.  An ordinary
+     * mapping is uploaded whole at unmap, which covers the range. */
+    GLint mapped = 0, access = 0;
+    glGetBufferParameteriv(t, GL_BUFFER_MAPPED, &mapped);
+    if (mapped) { glGetBufferParameteriv(t, GL_BUFFER_ACCESS_FLAGS, &access); if (!(access & GL_MAP_FLUSH_EXPLICIT_BIT)) return; }
+    glFlushMappedBufferRange(t, o, s);
+}
+/* GL_APPLE_flush_buffer_range's two hints (serialized modify, flushing unmap) only permit the driver to do LESS work:
+ * ignoring them (serialized, whole buffer at unmap) is correct. */
+void sb_emul_glBufferParameteriAPPLE(GLenum target, GLenum pname, GLint param)
+{
+    (void)target; (void)param;
+    if (pname != 0x8A12 && pname != 0x8A13) glHint(pname, GL_DONT_CARE);     /* raises GL_INVALID_ENUM */
+}
 /* GL_APPLE_flush_render: flush/finish the render without a swap. */
 void sb_emul_glFlushRenderAPPLE(void) { glFlush(); }
 void sb_emul_glFinishRenderAPPLE(void) { glFinish(); }

@@ -8,6 +8,7 @@
  *
  * When written, three things failed here (NVIDIA 620.85.02, 2026-12-26).  Fixed since: uniform buffers could not be bound
  * (glBindBufferBaseEXT withheld, and NVIDIA's ignores GL_UNIFORM_BUFFER), and glBegin in a core context killed the stream.
+ * Also fixed: glTransformFeedbackVaryingsEXT was a silent no-op on NVIDIA.
  * Still failing: a surface shared by two streams is refreshed from CPU memory (+2) in core contexts, not in legacy ones.
  *
  * NOT covered yet (the list; add as clients or the presenter need them):
@@ -38,6 +39,7 @@ static void clear(struct W *w, uint32_t c, float r, float g, float b)
 { w_op(w, c, DG_OP_clear_color, A_f(r), A_f(g), A_f(b), A_f(1)); w_op(w, c, DG_OP_clear, GL_COLOR_BUFFER_BIT, 0, 0, 0); }
 static void read_back(struct W *w, uint32_t c) { memset(img, 0xEE, sizeof img); CHECK(w_read_drawable(w, c, WID, HEI, img) == 0); }
 
+static const char *g_varying;      /* captured by transform feedback by the next program() */
 static uint32_t program(struct W *w, uint32_t c, const char *vs, const char *fs)
 {
     uint32_t prog = (uint32_t)w_call(w, c, DG_OP_create_program_object_ARB, 0, 0, 0, 0).result;
@@ -49,6 +51,8 @@ static uint32_t program(struct W *w, uint32_t c, const char *vs, const char *fs)
         w_op(w, c, DG_OP_compile_shader_ARB, sh, 0, 0, 0);
         w_op(w, c, DG_OP_attach_object_ARB, prog, sh, 0, 0);
     }
+    if (g_varying) { uint64_t a[16] = { prog, 1, GL_INTERLEAVED_ATTRIBS };
+        w_send(w, DG_OP_transform_feedback_varyings_EXT, c, 0, a, g_varying, (uint32_t)strlen(g_varying) + 1, NULL); g_varying = NULL; }
     w_op(w, c, DG_OP_link_program_ARB, prog, 0, 0, 0);
     struct pk q; pk_init(&q); q.a[0] = prog; q.a[1] = GL_LINK_STATUS; int ok = 0; pk_ptr(&q, 2, &ok, 4); int out[2] = { 0, 0 };
     pk_send(w, DG_OP_get_programiv, c, DG_REPLY, &q, out);
@@ -253,6 +257,43 @@ static void t_framebuffer_texture(struct W *w, uint32_t c, uint32_t vbo)
     w_op(w, c, DG_OP_bind_framebuffer_EXT, GL_FRAMEBUFFER, 0, 0, 0);
     sample(w, c, vbo, tex); read_back(w, c); CHECK_PX(10, 24, 255, 255, 0, "drawn through glFramebufferTexture");
 }
+/* capture the left quad moved to the right half, then draw from the captured buffer */
+static void t_transform_feedback(struct W *w, uint32_t c, uint32_t vbo)
+{
+    static const float zero[8];
+    uint32_t captured = buffer(w, c, GL_ARRAY_BUFFER, zero, sizeof zero);
+    g_varying = "moved";
+    uint32_t prog = program(w, c, "#version 150\nin vec2 pos;\nout vec2 moved;\nvoid main(){ moved = pos + vec2(1.0, 0.0); gl_Position = vec4(0.0); }\n", ORANGE);
+    w_op(w, c, DG_OP_use_program_object_ARB, prog, 0, 0, 0);
+    w_op(w, c, DG_OP_bind_buffer_base_EXT, GL_TRANSFORM_FEEDBACK_BUFFER, 0, captured, 0);
+    struct DGVertexArray a = attrib(0, 2, vbo);
+    w_op(w, c, DG_OP_enable, GL_RASTERIZER_DISCARD, 0, 0, 0);
+    w_op(w, c, DG_OP_begin_transform_feedback_EXT, GL_POINTS, 0, 0, 0);
+    draw(w, c, (struct draw){ .mode = GL_POINTS, .count = 4 }, &a, NULL, 1);
+    w_op(w, c, DG_OP_end_transform_feedback_EXT, 0, 0, 0, 0);
+    w_op(w, c, DG_OP_disable, GL_RASTERIZER_DISCARD, 0, 0, 0);
+    w_op(w, c, DG_OP_bind_buffer_base_EXT, GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0, 0);
+    NO_ERROR_(w, c, "transform feedback");
+    uint32_t plain = program(w, c, VS, ORANGE); w_op(w, c, DG_OP_use_program_object_ARB, plain, 0, 0, 0);
+    struct DGVertexArray b = attrib(0, 2, captured);
+    clear(w, c, 0, 0, 0); draw(w, c, (struct draw){ .mode = GL_TRIANGLE_FAN, .count = 4 }, &b, NULL, 1); read_back(w, c);
+    CHECK_PX(50, 24, 255, 128, 0, "captured vertices drawn"); CHECK_PX(10, 24, 0, 0, 0, "left half untouched");
+}
+static int integer(struct W *w, uint32_t c, GLenum pname)
+{
+    struct pk p; pk_init(&p); p.a[0] = pname; int v[4] = { -1 }; pk_ptr(&p, 1, v, sizeof v); int out[4] = { -1 };
+    pk_send(w, DG_OP_get_integerv, c, DG_REPLY, &p, out); return out[0];
+}
+/* APPLE/ATI names that are core functions */
+static void t_apple_twins(struct W *w, uint32_t c, uint32_t vbo)
+{
+    w_op(w, c, DG_OP_stencil_func_separate_ATI, GL_NEVER, GL_GEQUAL, 1, 0xff);
+    NO_ERROR_(w, c, "glStencilFuncSeparateATI");
+    CHECK(integer(w, c, GL_STENCIL_FUNC) == GL_NEVER && integer(w, c, GL_STENCIL_BACK_FUNC) == GL_GEQUAL);
+    w_op(w, c, DG_OP_bind_buffer, GL_ARRAY_BUFFER, vbo, 0, 0);
+    w_op(w, c, DG_OP_buffer_parameteri_APPLE, GL_ARRAY_BUFFER, 0x8A13 /* FLUSHING_UNMAP */, 0, 0);
+    NO_ERROR_(w, c, "glBufferParameteriAPPLE");
+}
 static void t_iosurface(struct W *w, uint32_t c, uint32_t vbo)
 {
     uint32_t tex = rect_texture(w, c);
@@ -324,6 +365,8 @@ int main(int argc, char **argv)
         t_msaa_resolve(&w, c, vbo);
         t_two_targets(&w, c, vbo);
         t_framebuffer_texture(&w, c, vbo);
+        t_transform_feedback(&w, c, vbo);
+        t_apple_twins(&w, c, vbo);
         t_iosurface(&w, c, vbo);
         t_shared_surface(lib, &w, c, vbo, P[i].profile, 7000 + (uint32_t)i);
         t_fixed_function_refused(&w, c);      /* last: a regression here takes the stream down */

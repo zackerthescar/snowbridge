@@ -31,6 +31,12 @@ void sb_emul_glBeginTransformFeedbackEXT(GLenum mode);          /* SB_EMULATE gl
 void sb_emul_glEndTransformFeedbackEXT(void);                   /* SB_EMULATE glEndTransformFeedbackEXT sb_emul_glEndTransformFeedbackEXT : GL_VERSION_3_0 */
 void sb_emul_glGetTransformFeedbackVaryingEXT(GLuint program, GLuint index, GLsizei bufSize, GLsizei *length, GLsizei *size, GLenum *type, char *name); /* SB_EMULATE glGetTransformFeedbackVaryingEXT sb_emul_glGetTransformFeedbackVaryingEXT : GL_VERSION_3_0 */
 void sb_emul_glFramebufferTextureEXT(GLenum target, GLenum attachment, GLuint texture, GLint level); /* SB_EMULATE glFramebufferTextureEXT sb_emul_glFramebufferTextureEXT : GL_VERSION_3_2 */
+void sb_emul_glTransformFeedbackVaryingsEXT(GLuint program, GLsizei count, const char *const *varyings, GLenum mode); /* SB_EMULATE glTransformFeedbackVaryingsEXT sb_emul_glTransformFeedbackVaryingsEXT : GL_VERSION_3_0 */
+void sb_emul_glBindBufferOffsetEXT(GLenum target, GLuint index, GLuint buffer, GLintptr offset); /* SB_EMULATE glBindBufferOffsetEXT sb_emul_glBindBufferOffsetEXT : GL_VERSION_3_0 */
+void sb_emul_glFramebufferTextureFaceEXT(GLenum target, GLenum attachment, GLuint texture, GLint level, GLenum face); /* SB_EMULATE glFramebufferTextureFaceEXT sb_emul_glFramebufferTextureFaceEXT : GL_VERSION_3_0 */
+void sb_emul_glStencilFuncSeparateATI(GLenum front, GLenum back, GLint ref, GLuint mask); /* SB_EMULATE glStencilFuncSeparateATI sb_emul_glStencilFuncSeparateATI : GL_VERSION_2_0 */
+void sb_emul_glStencilOpSeparateATI(GLenum face, GLenum sfail, GLenum dpfail, GLenum dppass); /* SB_EMULATE glStencilOpSeparateATI sb_emul_glStencilOpSeparateATI : GL_VERSION_2_0 */
+void sb_emul_glBufferParameteriAPPLE(GLenum target, GLenum pname, GLint param); /* SB_EMULATE glBufferParameteriAPPLE sb_emul_glBufferParameteriAPPLE : GL_VERSION_3_0 */
 void sb_emul_glBindVertexArrayAPPLE(GLuint array);          /* SB_EMULATE glBindVertexArrayAPPLE sb_emul_glBindVertexArrayAPPLE : GL_VERSION_3_0, GL_ARB_vertex_array_object */
 void sb_emul_glDeleteVertexArraysAPPLE(GLsizei n, const GLuint *arrays); /* SB_EMULATE glDeleteVertexArraysAPPLE sb_emul_glDeleteVertexArraysAPPLE : GL_VERSION_3_0, GL_ARB_vertex_array_object */
 void sb_emul_glGenVertexArraysAPPLE(GLsizei n, GLuint *arrays); /* SB_EMULATE glGenVertexArraysAPPLE sb_emul_glGenVertexArraysAPPLE : GL_VERSION_3_0, GL_ARB_vertex_array_object */
