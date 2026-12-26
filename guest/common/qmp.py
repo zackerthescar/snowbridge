@@ -78,7 +78,8 @@ class QMP:
     def move(self, x, y, w=1024, h=768):
         """Absolute pointer move in screen pixels (usb-tablet, 0..32767)."""
         # self.cal = (ax, bx, ay, by): guest_px = a * requested_px + b  (measured per guest OS)
-        ax, bx, ay, by = getattr(self, "cal", DEFAULT_CAL)
+        # The stretch is about the screen centre, so the offsets scale with the mode (DEFAULT_CAL's are 1024x768 pixels).
+        ax, bx, ay, by = getattr(self, "cal", (DEFAULT_CAL[0], DEFAULT_CAL[1] * w / 1024, DEFAULT_CAL[2], DEFAULT_CAL[3] * h / 768))
         x = min(max((x - bx) / ax, 0), w - 1)
         y = min(max((y - by) / ay, 0), h - 1)
         ev = [{"type": "abs", "data": {"axis": "x", "value": int(x * 32767 / (w - 1))}},

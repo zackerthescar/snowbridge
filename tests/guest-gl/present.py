@@ -141,7 +141,7 @@ def drag(m, width, height, seconds=10, rate=60):
     m.ssh("osascript -e 'tell application \"Finder\" to activate' -e 'tell application \"Finder\" to open (path to applications folder)' "
           "-e 'tell application \"Finder\" to set bounds of front window to {100, 100, 740, 500}'")
     time.sleep(3)
-    q = QMP(os.path.join(W, m.osn + ".qmp")); q.cal = (1, 0, 1, 0)
+    q = QMP(os.path.join(W, m.osn + ".qmp"))     # default calibration: it undoes the usb-tablet stretch for this mode
     move = lambda x, y: q.move(x, y, w=width, h=height)
     button = lambda down: q.cmd("input-send-event", events=[{"type": "btn", "data": {"down": down, "button": "left"}}])
     def circle():
@@ -154,7 +154,25 @@ def drag(m, width, height, seconds=10, rate=60):
             time.sleep(max(0, t0 + n / rate - time.time()))
         button(False)
         return {"pointer_moves_per_s": round(n / (time.time() - t0), 1)}
+    bounds = lambda: m.ssh("""osascript -e 'tell application "Finder" to get bounds of front window'""").strip()
+    def proof():     # a short drag to a different place, then ask Finder: a pointer that misses the title bar measures nothing
+        at = bounds()
+        move(420, 88); time.sleep(0.2); button(True)
+        for i in range(1, 11):
+            move(420 + 15 * i, 88 + 8 * i); time.sleep(0.05)
+        button(False); time.sleep(1)
+        after = bounds()
+        move(570, 168); time.sleep(0.2); button(True)
+        for i in range(1, 11):
+            move(570 - 15 * i, 168 - 8 * i); time.sleep(0.05)
+        button(False); time.sleep(1)
+        return at, after
+    before, after = proof()
+    if before == after or not after:
+        q.f.close(); q.s.close()
+        return {"displayed_changes_per_s": None, "error": "the drag did not move the window (bounds %r)" % before}
     r = m.changes(circle)
+    r["drag_proof_bounds"] = [before, after]
     q.f.close(); q.s.close()
     return r
 
