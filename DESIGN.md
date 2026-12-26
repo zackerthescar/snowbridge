@@ -46,3 +46,27 @@ panics (pmap_flush_tlbs / spinlock timeout, 750 ms on SL). Measured: one 1.0 s c
   second op. Results are only written to guest memory by that fetch, under the BQL, after re-validating ranges and epoch/token.
 - One pending op per stream. Close, reset, process death and guest reboot cancel the host wait and must wake the sleeper.
 - The kext must hold no lock that other clients or WindowServer need while it sleeps.
+
+## Presentation redesign (2026-12-26): pixels stay on the GPU
+### What VIM does (read from its source)
+- Swap (cgs-drawable.c VIMTryDeferredPresent): publish + seal an immutable GPU version, tell the kext "GPU newer" (kIOVM2DDeferSurface).
+  No pixels move. WindowServer binds that version as a texture (VIMImportCGSTexture / version textures).
+- Pixels reach guest memory only for a real CPU read (kext ContentRead -> materializeGPU -> readGPUSurface = VIM_GL_SERVICE_READ).
+- The composited primary is presented from the GPU: AccelCaps bit 4 + VIMDirectGLGPUPresentation -> kext gpuPresentationFlush ->
+  VIM_GL_SERVICE_PRESENT(hold, epoch) -> direct-display-sender-host.c: worker thread, 3 in-flight versions, completion queue, back-pressure via
+  VIM_GL_SERVICE_READY; an optional coalescing low-priority thread mirrors into guest VRAM for CPU readers.
+- Guest-RAM/VRAM texture aliasing (direct-vram-*.c) is gated to Intel host GPUs: it is NOT what makes VIM fast on Apple Silicon.
+### What we did wrong
+1. AccelCaps 11 / no GPU presentation (there was no Linux display consumer). With that, every window flush goes through the kext's surface_flush ->
+   ContentRead -> a full synchronous GPU->CPU->guest copy, every frame, by construction.
+2. IOSurface is a malloc'ed block: textures of the same surface in different share groups (= processes) are synchronised by CPU copies.
+   On macOS they alias one GPU allocation; all of VIM's host code relies on that.
+3. Our presenter (GPU_PRESENT=1) still does glGetTexImage + memcpy on the presenting thread.
+### Target
+A. Storage: IOSurface = one GPU allocation, imported in every share group that uses it (mechanism decided by tests/host-gl/share-probe.c).
+   CPU pages exist only while locked/mapped; IOSurfaceLock is the only place that copies. Cross-context order: fences/semaphores, not glFinish.
+B. Presenter: port the structure of direct-display-sender-host.c (3 slots, worker, completion, READY back-pressure). Consumer = QEMU console:
+   dma-buf or shared texture scanout (dpy_gl_scanout_*) for GL displays; asynchronous PBO readback into the console surface for VNC/none.
+   Mirror into guest VRAM coalesced and off the presentation path.
+C. Guest: AccelCaps 15 + VIMDirectGLGPUPresentation on 10.4-10.8, 5 on 10.9+ (VIM's values), once B works. CPU-primary stays as a fallback knob.
+D. Metric: frames that reach the scanout, and swap-to-scanout latency (tests/guest-gl presentation meter). Rendered fps alone is not a result.
