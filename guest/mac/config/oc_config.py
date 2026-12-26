@@ -162,19 +162,24 @@ def build(sample, *, os_name, boot_args, arch64=True, r600=False, rom_path=None,
 # VIM injects its kexts through OpenCore (scripts/build-opengl-firmware.py); the installed disk is untouched.
 VIM_PREBUILT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..",
                             "third_party", "vim", "prebuilt", "PassthroughOpenGL")
-VIM_KERNEL = {"sl": 10, "lion": 11}
-VIM_DIR = {"sl": "snowleopard", "lion": "lion"}
+VIM_KERNEL = {"sl": 10, "lion": 11, "sierra": 16}
+VIM_DIR = {"sl": "snowleopard", "lion": "lion", "sierra": "sierra"}
+# Payloads SnowBridge does not vendor come from an upstream VIM checkout (research/vim-upstream).
+VIM_UPSTREAM = os.environ.get("VIM_UPSTREAM") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..",
+                                                              "vim-upstream", "Source", "prebuilt", "PassthroughOpenGL")
 VIM_MODEL = "Intel HD Graphics 3000"  # period profile that VMsvga2 publishes as `model` (as in VIM)
 VIM_NAMES = ("VMsvga2", "VMsvga2Accel")
 
 
 def _vim_kexts(os_name):
-    return os.path.join(VIM_PREBUILT, VIM_DIR[os_name], "Kernel")
+    return os.path.join(VIM_UPSTREAM if os_name == "sierra" else VIM_PREBUILT, VIM_DIR[os_name], "Kernel")
 
 
 def accel_dir(os_name):
     """Where VMsvga2Accel.kext comes from.  Default: guest/kext/prebuilt (VIM's source + zero-on-allocation patch, built by
     guest/kext/build.py).  $SB_ACCEL_KEXT = "vim" selects VIM's prebuilt, or a build.py output directory."""
+    if os_name == "sierra":
+        return _vim_kexts(os_name)
     choice = os.environ.get("SB_ACCEL_KEXT") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "kext", "prebuilt")
     if choice == "vim":
         return _vim_kexts(os_name)
@@ -195,9 +200,12 @@ def install_vim_kexts(dest, os_name, gpu_presentation=False):
             os.makedirs(t, exist_ok=True)
             for f in files:
                 shutil.copyfile(os.path.join(d, f), os.path.join(t, f))
+    if os_name == "sierra":
+        shutil.copytree(os.path.join(os.path.dirname(src), "Audio", "VoodooHDA.kext"), os.path.join(dest, "VoodooHDA.kext"),
+                        copy_function=shutil.copyfile)
     p = os.path.join(dest, "VMsvga2.kext", "Contents", "Info.plist")
     info = plistlib.load(open(p, "rb"))
-    info["IOKitPersonalities"]["VMsvga2"]["IOHardwareModel"] = VIM_MODEL
+    info["IOKitPersonalities"]["VMsvga2"]["IOHardwareModel"] = "Intel HD Graphics 630" if os_name == "sierra" else VIM_MODEL
     # keep Apple's AGPMController from attaching AGPM to our framebuffer (WindowServer/IOGraphics deadlock;
     # see third_party/vim/scripts/build-opengl-firmware.py claim_agpm_enabler)
     info["IOKitPersonalities"]["VIMClaimAGPMEnabler"] = {
@@ -213,7 +221,9 @@ def install_vim_kexts(dest, os_name, gpu_presentation=False):
     # published with UPDATE, which QEMU scans out.  --gpu-presentation restores VIM's values (Lion then shows a
     # frozen boot console: measured).
     info["IOKitPersonalities"]["VMsvga2Accel"].update(
-        AccelCaps=15 if gpu_presentation else 11, VIMDirectGLCompositor=True,
+        # VIM uses 5 (1 | page-flip 4) from Mavericks on; without GPU presentation drop the page-flip bit
+        AccelCaps=int(os.environ["SB_ACCEL_CAPS"]) if os.environ.get("SB_ACCEL_CAPS") else
+        (5 if gpu_presentation else 1) if os_name == "sierra" else 15 if gpu_presentation else 11, VIMDirectGLCompositor=True,
         VIMDirectGLGPUPresentation=bool(gpu_presentation))
     plistlib.dump(info, open(p, "wb"))
 
@@ -221,7 +231,8 @@ def install_vim_kexts(dest, os_name, gpu_presentation=False):
 def add_vim(c, os_name):
     k = VIM_KERNEL[os_name]
     c["Kernel"]["Add"] = []
-    for name in VIM_NAMES:
+    # VIM's loader injects no graphics kexts into Apple's installer (it runs on the firmware framebuffer)
+    for name in () if os_name == "sierra" and os.environ.get("INSTALL") == "1" else VIM_NAMES:
         c["Kernel"]["Add"].append({
             "Arch": "x86_64", "BundlePath": name + ".kext", "Comment": "SnowBridge " + name,
             "Enabled": True, "ExecutablePath": "Contents/MacOS/" + name,
@@ -236,6 +247,29 @@ def add_vim(c, os_name):
         "Comment": "Native OS X dependency of VMsvga2", "Enabled": True, "ExecutablePath": "IOGraphicsFamily",
         "Identifier": "com.apple.iokit.IOGraphicsFamily", "PlistPath": "Info.plist",
         "MaxKernel": "%d.99.99" % k, "MinKernel": "%d.0.0" % k})
+    if os_name == "sierra":
+        # Apple's 10.12 kernel caches carry DrizzlePlatformSupport, a dummy that outscores AppleSMC on APP0001; protected
+        # binaries (fontd, ...) then wait forever for DSMOS.  VIM disables it too (PassthroughOpenGLBootPolicy.h).
+        c["Kernel"]["Block"] = [{"Arch": "Any", "Comment": "dummy SMC claimant", "Enabled": True,
+                                 "Identifier": "com.apple.driver.DrizzlePlatformSupport", "Strategy": "Disable",
+                                 "MinKernel": "16.0.0", "MaxKernel": "16.99.99"}]
+        # sound (-device intel-hda): VIM's VoodooHDA plus the native families it links, in dependency order
+        if os.environ.get("INSTALL") != "1":
+            c["Kernel"]["Add"].append({"Arch": "x86_64", "BundlePath": "VoodooHDA.kext", "Comment": "sound", "Enabled": True,
+                                       "ExecutablePath": "Contents/MacOS/VoodooHDA", "PlistPath": "Contents/Info.plist",
+                                       "MinKernel": "16.0.0", "MaxKernel": "16.99.99"})
+            for i, b in (("com.apple.kext.OSvKernDSPLib", "OSvKernDSPLib"), ("com.apple.kec.Libm", "Libm"),
+                         ("com.apple.vecLib.kext", "vecLib"), ("com.apple.iokit.IOAudioFamily", "IOAudioFamily")):
+                c["Kernel"]["Force"].append({"Arch": "x86_64", "BundlePath": "System/Library/Extensions/%s.kext" % b,
+                                             "Comment": "for VoodooHDA", "Enabled": True, "ExecutablePath": "Contents/MacOS/" + b,
+                                             "Identifier": i, "PlistPath": "Contents/Info.plist",
+                                             "MinKernel": "16.0.0", "MaxKernel": "16.99.99"})
+        # same guest policy as VIM's build-opengl-firmware.py for kernel >= 15: unsigned kexts + framework replacement
+        nv = c["NVRAM"]["Add"]["7C436110-AB2A-4BBB-A880-FE41995C9F82"]
+        nv["csr-active-config"] = (0x67).to_bytes(4, "little")
+        c["NVRAM"]["Delete"]["7C436110-AB2A-4BBB-A880-FE41995C9F82"].append("csr-active-config")
+        if "amfi_get_out_of_my_way=" not in nv["boot-args"]:
+            nv["boot-args"] += " amfi_get_out_of_my_way=0x1"
     if os_name == "sl":
         # XNU 1504's 250 ms lock/TLB deadline is short for a synchronous GL exit (VIM uses 1 s).  But the kernel keeps
         # LockTimeOutTSC = timeout * TSC rate in 32 bits, and our guest sees the host TSC: at 4.4 GHz, 1 s wraps to

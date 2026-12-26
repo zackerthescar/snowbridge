@@ -70,14 +70,16 @@ args=(
   -drive if=none,id=hd0,format=qcow2,file="$DISK",discard=unmap
   -device ide-hd,drive=hd0,bus=ide.1,bootindex=1
   -device usb-ehci,id=ehci,addr=0x2 -device usb-kbd,bus=ehci.0 -device usb-tablet,bus=ehci.0
-  -netdev user,id=n0,hostfwd=tcp:127.0.0.1:${SSH_PORT:-$([ "$OSNAME" = sl ] && echo 2222 || echo 2223)}-:22 -device e1000-82545em,netdev=n0,addr=0x3
+  -netdev user,id=n0,hostfwd=tcp:127.0.0.1:${SSH_PORT:-$(case $OSNAME in sl) echo 2222;; lion) echo 2223;; *) echo 2224;; esac)}-:22 -device e1000-82545em,netdev=n0,addr=0x3
   -qmp unix:"$QMP",server,nowait
-  -monitor none -serial "file:$IMG/$OSNAME.serial.log"
+  -monitor none -serial "${SERIAL:-file:$IMG/$OSNAME.serial.log}"
 )
 if [ "${INSTALL:-0}" = 1 ]; then
   case $OSNAME in
     sl) args+=(-drive if=none,id=inst,format=raw,file="$IMG/sl-install.gpt.img",snapshot=on
                -device ide-hd,drive=inst,bus=ide.2,bootindex=2) ;;
+    sierra) args+=(-drive if=none,id=inst,format=raw,file="$IMG/sierra-install.raw",snapshot=on
+                   -device ide-hd,drive=inst,bus=ide.2,bootindex=2) ;;
     lion) args+=(-drive if=none,id=inst,format=raw,file="$IMG/lion-base.gpt.img",snapshot=on
                  -device ide-hd,drive=inst,bus=ide.2,bootindex=2
                  -drive if=none,id=esd,format=raw,file="$IMG/lion-esd.gpt.img",snapshot=on

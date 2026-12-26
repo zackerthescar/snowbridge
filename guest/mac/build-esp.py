@@ -65,7 +65,7 @@ def run(*a, **k):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--os", choices=["sl", "lion"], default="sl")
+    ap.add_argument("--os", choices=["sl", "lion", "sierra"], default="sl")
     ap.add_argument("--r600", action="store_true", help="inject r600 DeviceProperties")
     ap.add_argument("--rom", default=os.path.join(ROOT, ".build", "r600.rom"),
                     help="VBIOS injected as ATY,bin_image with --r600 (default .build/r600.rom)")
@@ -78,13 +78,14 @@ def main():
     ap.add_argument("--picker", default="Builtin")
     ap.add_argument("--timeout", type=int, default=0)
     ap.add_argument("--boot-args", default=None)
-    ap.add_argument("--smbios", default="MacPro3,1")
+    ap.add_argument("--smbios", default=None)
     ap.add_argument("--hfs", choices=["apple", "open"], default=None,
                     help="HFS+ driver (default: apple for lion, open for sl)")
     ap.add_argument("-o", "--output")
     ap.add_argument("--check", action="store_true",
                     help="do not write: exit 3 if the existing image does not match this configuration")
     a = ap.parse_args()
+    a.smbios = a.smbios or ("iMac14,2" if a.os == "sierra" else "MacPro3,1")
 
     zp = fetch()
     z = zipfile.ZipFile(zp)
@@ -108,7 +109,7 @@ def main():
     for name in ("EFI/BOOT/BOOTx64.efi", "EFI/OC/OpenCore.efi"):
         with open(os.path.join(stage, name), "wb") as f:
             f.write(z.read("X64/" + name))
-    hfs = a.hfs or ("apple" if a.os == "lion" else "open")
+    hfs = a.hfs or ("open" if a.os == "sl" else "apple")
     drivers = ["OpenHfsPlus.efi" if hfs == "open" else "HfsPlusLegacy.efi", "OpenRuntime.efi"]
     for d in drivers:
         with open(os.path.join(oc, "Drivers", d), "wb") as f:

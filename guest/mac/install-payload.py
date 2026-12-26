@@ -113,20 +113,21 @@ sync; echo restored
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--os", choices=["sl", "lion"])
+    ap.add_argument("--os", choices=["sl", "lion", "sierra"])
     ap.add_argument("--port", type=int, default=int(os.environ.get("SSH_PORT", "0")))
     ap.add_argument("--uninstall", action="store_true")
     ap.add_argument("--no-patch", action="store_true", help="install VIM's unpatched GL client library")
     a = ap.parse_args()
-    a.port = a.port or (2223 if a.os == "lion" else 2222)
+    a.port = a.port or {"lion": 2223, "sierra": 2224}.get(a.os, 2222)
     ver = ssh(a.port, "sw_vers -productVersion").strip()
-    osn = a.os or ("sl" if ver.startswith("10.6") else "lion" if ver.startswith("10.7") else None)
-    if not osn or ver[:4] != {"sl": "10.6", "lion": "10.7"}[osn]:
+    osn = a.os or ("sl" if ver.startswith("10.6") else "lion" if ver.startswith("10.7") else "sierra" if ver.startswith("10.12") else None)
+    if not osn or ver.rsplit(".", ver.count(".") - 1)[0] != {"sl": "10.6", "lion": "10.7", "sierra": "10.12"}[osn]:
         sys.exit("guest is %s; payload set %s does not apply" % (ver, osn))
     if a.uninstall:
         print(ssh(a.port, "sudo -n sh -c '%s'" % UNINSTALL.replace("'", "'\\''")))
         return
-    src = os.path.join(PREBUILT, {"sl": "snowleopard", "lion": "lion"}[osn], "GuestTools")
+    src = os.path.join(os.environ.get("VIM_UPSTREAM") or os.path.join(ROOT, "../vim-upstream/Source/prebuilt/PassthroughOpenGL"), "sierra", "GuestTools") \
+        if osn == "sierra" else os.path.join(PREBUILT, {"sl": "snowleopard", "lion": "lion"}[osn], "GuestTools")
     paths = {f: os.path.join(src, f) for f in FILES}
     buf = io.BytesIO()
     with tempfile.TemporaryDirectory() as workdir:
